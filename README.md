@@ -39,13 +39,14 @@ been tried.
 5. **Sending.** A render thread makes a frame every 1/120 s: the zone colours at that moment, smooth (Hermite)
    interpolation in light between neighbouring zones for every LED, then brightness and the calibration gains
    per channel (see Calibration). `Ddp`
-   sends it to UDP port 4048. A frame equal to the last one is sent twice more and then only every 250 ms, so
-   a still picture costs 4 packets a second. `Ddp` switches WLED on and off through its JSON API
+   sends it to UDP port 4048. A frame equal to the last one is sent twice more and then every 20 ms (about 50
+   small packets a second): with fewer, the TV's Wi-Fi goes into power save and the first frames of a change
+   arrive up to ~300 ms late. The service also holds a low-latency Wi-Fi lock while it runs. `Ddp` switches WLED on and off through its JSON API
    (`POST /json/state`).
 
 ### Transitions and delay
 
-The hardware gives about one point per frame, so each of the 14 zones is read only every ~0.29 s. `ColourEngine`
+The hardware gives about one point per frame, so each of the 14 zones is read only every ~0.12 s. `ColourEngine`
 keeps the strip quick and smooth anyway:
 
 - **Continuous motion, like a spring.** Each channel of each zone follows its newest reading like a critically
@@ -57,41 +58,92 @@ keeps the strip quick and smooth anyway:
 - **Gliding small changes.** A reading within 32 (of 255) of the target (slow fades, pans, grain) glides the
   target there over the time until the zone's next reading, so a gradual change stays gradual. Bigger changes
   move the target at once.
-- **Cut and fade prediction.** When two of the last three readings change brightness a lot the same way, the
-  zones not read yet get that change at once: their own hue at the new brightness, or the new scene's mean
-  colour if they were dark. All of them move together at the *cut* pace; a later real reading redirects them.
+- **Cuts and fades.** When two of the last three readings change brightness a lot the same way, the zones that
+  showed it and every zone's next reading move at the *cut* pace in both directions, so a cut to a dark scene
+  doesn't fade out slowly at the release pace. Each zone still goes only where its own reading says: zones not
+  read yet are not guessed. An earlier version gave them the cut's brightness change (or, if they were dark, the
+  new readings' mean colour) at once. A change over only part of the picture looks just like the start of a cut,
+  so while scrolling a menu every row of posters passing the bottom edge lit the whole strip, dark zones
+  included: a recorded scroll in Nuvio replayed through both versions had 199 flashes against 94 in the readings
+  themselves; without the guess, 92. With every zone read within ~0.15 s, the guess won little anyway.
 - **Soft black.** A zone's target is off at or below 10 (of 255) and lights again only from 18 (no flicker at the
   edge); it fades there at the release pace and ends at a true 0.
 - **Picture values, LED curve at the end.** The motion is computed on the picture's own (gamma-encoded) values,
   so fades look even. The LED curve (gamma 2.0) comes at the end, then the mix between zones is done in light and
   the brightness setting is applied before rounding to 8 bits. WLED applies no gamma to realtime data by default,
   so leave that as it is.
-- **Dithering.** While colours move, the 8-bit rounding error is carried to the next frame, so slow fades in the
-  dark pass through in-between levels instead of visible 1/255 steps. A still picture gives identical frames, so
-  only a few packets a second are sent.
+- **Dark colours lifted.** On its own the LED curve gives dark colours very little light: a colour at 40 of 255
+  on the edge gets 2.5 % of an LED (6 of 255), 30 of 255 only 1.4 %, so the strip stayed dark next to a plainly
+  coloured picture until it got brighter. *Czułość na ciemne kolory* makes a zone's light follow its brightest
+  channel to the power 1.7 (*średnia*, default) or 1.4 (*wysoka*) instead of 2 (*niska*, the curve alone), all
+  channels scaled together so the hue stays: 40 of 255 gives 11 or 19 of 255 instead of 6. Full brightness and
+  black don't change, and the black gate (on from 18) still switches the strip off in black.
+- **Steady 8-bit levels.** Each LED moves to the next level at its own point between the two (offsets spread
+  evenly along the strip), so in a zone of ~5 LEDs a slow fade in the dark steps one LED at a time, a fifth of a
+  level, instead of all of them at once. An LED keeps its level until the value is clearly past that point, so
+  picture noise never makes it toggle. This replaced temporal dithering (the rounding error carried to the next
+  frame): at the low end one level is 15-50 % of an LED's light, a value near a level repeated its pattern only a
+  few times a second, and WLED on the ESP32-C3 shows ~60 of the 120 frames a second, so looked at directly the
+  LEDs flickered. On a recorded menu scroll each LED went back and forth between two levels ~80 times a second
+  over its three channels; now ~1, all of it from the picture. A still picture gives identical frames, so only a
+  keepalive is sent.
 
 Profiles (**Płynność** in the app), times to 90 %:
 
 | Profile | attack | release | cut |
 |---|---|---|---|
-| *dynamiczna* (dynamic) | 150 ms | 500 ms | 100 ms |
-| *standardowa* (standard, default) | 250 ms | 700 ms | 120 ms |
-| *spokojna* (calm) | 500 ms | 1200 ms | 200 ms |
+| *dynamiczna* (dynamic) | 80 ms | 300 ms | 80 ms |
+| *standardowa* (standard, default) | 130 ms | 450 ms | 90 ms |
+| *spokojna* (calm) | 280 ms | 800 ms | 150 ms |
+
+The profiles were made quicker once the zones were read ~8 times a second instead of ~3: the spring no longer has
+to hide long gaps between readings (earlier: 150/500/100, 250/700/120 and 500/1200/200 ms).
 
 Simulated on the real `ColourEngine` with the TV's reading rhythm (`LatencySimulationTest`), from a full-screen
-black/white change: the strip starts moving (10 %) after a median **~50 ms** in every profile, and reaches 90 %
-after **135 / 155 / 238 ms** (dynamic / standard / calm). A slow fade comes out in even steps, with no flat frames
+black/white change: the strip starts moving (10 %) after a median **~43 / 51 / 59 ms**, and reaches 90 % after
+**155 / 163 / 215 ms** (dynamic / standard / calm), the zones changing one after another as they are read. With
+the guessed cuts it was 96 / 111 / 167 ms to 90 %, and on the TV, with the panel and the HAL included, the
+*Test opóźnienia* gave 64 ms to 10 % and 130 ms to 90 % (standard); expect about 50 ms more to 90 % now, the
+price of never flashing zones the picture didn't change. A slow fade comes out in even steps, with no flat frames
 in between. Add the way from the panel to the HAL (about a frame) and the network.
 
 ### The catch in `GetPixelInfo`
 
-The hardware **latches the requested position once per displayed frame**. It returns the pixel at the position
-latched at the last vsync, which is usually the one from the *previous* call. So every point is asked for twice,
-one frame plus 2 ms apart: the second answer always belongs to that point. That allows about 45–50 points per
-second. More controllers don't help, because the HAL hands out the same handle and the same latch.
+The hardware **captures the pixel at the asked position when the panel's scan-out passes that line**, and a call
+returns the last capture, which is normally the pixel of the point asked in the *previous* call. The panel's frame
+is what counts, not Android's: on this TV Android reports 60 Hz while the panel runs at 120 Hz.
 
-Letterbox and pillarbox bars (2.39:1 films, 4:3 pictures) are detected and skipped. The probes for them are spread
-over the normal readings, one per round, every 20 s, so they never stall the stream.
+The simple way, used when the HAL gives no vsync time, asks for every point twice, one panel frame plus 1.5 ms
+apart, and keeps the second answer (~80 points per second at 120 Hz; ~46 when waiting Android's 60 Hz frame).
+
+The daemon normally does better: `GetVsyncInfo` (code 60) gives the last vsync's time, on `System.nanoTime`'s
+clock, and the frame period, so it knows when the scan is at each line (`Scan`). It asks **once per point**, timed
+so that the scan has passed the previous point's line since it was asked, and does not pass the new point's line
+while the call runs (~1.5 ms, a fifth of a frame). The answer then belongs to the previous point. The second rule
+matters: a point on a line the scan reaches during the call answers with its *own* pixel (measured with
+`HalProbe sched`: up to ~90 % wrong for such points, none otherwise). After each call the real start and end times
+are checked against both rules, and an answer they can't vouch for is dropped, not guessed. Result: ~120 points
+per second, 0 wrong answers in ~1500 checked on a test picture. The reply carries no position, so the timing is
+what tells the points apart.
+
+The period `GetVsyncInfo` reports is the nominal one. With a 59.94 Hz HDMI source the panel runs at 119.88 Hz
+(8.3418 ms a frame) while the HAL still says 8.3333 ms, so timing extrapolated from it drifts by a tenth of a frame
+a second. The daemon therefore measures the real period from the vsync times themselves and asks for a fresh
+vsync time every 0.5 s. Measured on HDMI with `HalProbe scantest`: 33 % wrong answers with the reported period
+and a 2 s resync (zones flickered or stayed dark), 0 in ~4800 with the measured one. More controllers don't help, because the HAL hands out the same handle.
+
+### Black bars
+
+Letterbox and pillarbox bars of any size are found all the time (`BlackBars`), with two probe reads per round of
+the 14 zones (~15 a second). A sweep walks each edge from the panel border inwards in steps of 2 % of the height
+(top, bottom) or width (left, right), two points per step, until one shows picture; the bar ends half way between
+the last black step and the first picture step. Top and bottom are probed at 12 % and 88 % of the width, so
+subtitles in the bottom bar don't count, and the smaller side wins, so a dark sky can't widen the bars. Black means
+no channel above 10: real bars are 0, while dark pictures and dark app backgrounds rarely are. An edge that is
+black all the way in (a dark scene) changes nothing. Bars that shrink are taken at once; bars that grow must be
+seen in two sweeps in a row. A sweep takes 0.3 s for a full picture and up to ~2 s for 2.39:1 or 4:3. The status
+line shows the detected picture format (e.g. *obraz 2.34:1*). To try it without a film:
+`adb shell am start -n local.ambilight/.MainActivity --es open bars --es ratio 2.39`.
 
 ### Why not ordinary screen capture
 
@@ -160,6 +212,8 @@ goes to the background, the daemon reads the whole picture again. `tools/make_de
 - **Kierunek** (strip direction), **Układ** (3 or 4 sides) and **Przesunięcie** (offset: left and right move
   it by one LED) match the mapping to how the strip is mounted. **Liczba diod** is the LED count.
 - **Jasność** (brightness, 10–100 %) and **Płynność** (smoothness): the profiles above; left and right switch them.
+- **Czułość na ciemne kolory** (sensitivity to dark colours): *niska*, *średnia* (default), *wysoka*; see *Dark
+  colours lifted* above.
   Builds before this setting had *Reakcja*: *szybka* (fast) becomes *dynamiczna*, *płynna* (smooth) *standardowa*.
 - **Filtr napisów** (subtitle filter) stops white and yellow subtitles from lighting the middle of the bottom edge.
   It works with 4 sides only.
@@ -178,9 +232,10 @@ goes to the background, the daemon reads the whole picture again. `tools/make_de
 
 ## Limitations
 
-- **Speed.** About 45–50 picture points per second (a hardware limit), so each of the 14 zones is read about 3
-  times a second. Cuts and fades react within about 0.1 s thanks to the prediction; a colour change in one spot
-  of the screen shows when its zone is read, on average after ~0.15 s.
+- **Speed.** About 105 zone readings per second at 120 Hz (one point per panel frame, ~12 % of them for the black bars), so each of the 14 zones is read
+  about 7-8 times a second. A cut reaches every zone within one round of reads (~0.15 s), each then moving at the
+  cut pace; a colour change in one spot of the screen shows when its zone is read, on average after ~0.07 s. A change of hue at the same
+  brightness counts as a cut too, so it isn't averaged with the old colour.
 - **ADB.** Network debugging has to stay on. This TV turns it back on by itself after a restart.
   - Android withdraws the approval for a key after 7 days without use. If the TV hasn't been on for over a week,
     the approval dialog comes back.
@@ -212,6 +267,15 @@ the app first, so the daemon isn't using the same latch:
 ```bash
 APK=$(adb shell pm path local.ambilight | cut -d: -f2)
 adb shell "CLASSPATH=$APK app_process /system/bin local.ambilight.PixelProbe 50 3 100,540 3700,1080"
+```
+
+To see how the strip handles a piece of content, record the daemon's readings with timestamps (Ambilight off in
+the app, as above; arguments: panel size, sides, zones, frame ms, points per zone) and replay them through the
+`ColourEngine`. The replay writes a picture of the readings and of the strip, and counts flashes:
+
+```bash
+adb shell "CLASSPATH=$APK app_process /system/bin local.ambilight.PixelDaemon 3840 2160 4 14 19 2 trace" > trace.txt
+TRACE=$PWD/trace.txt OUT=$PWD/replay ./gradlew testDebugUnitTest --tests local.ambilight.TraceReplayTest --rerun
 ```
 
 ## DDP packet (as used here)

@@ -6,15 +6,17 @@ import kotlin.concurrent.thread
 /**
  * Runs as the shell user, started by AmbilightService over the TV's own ADB:
  *   CLASSPATH=<apk> app_process /system/bin local.ambilight.PixelDaemon <panelW> <panelH> <sides> <segments> <frameMs>
- *       [<pointsPerSegment>]
+ *       [<pointsPerSegment> [trace]]
  *
  * It reads output pixels from the MediaTek render HAL (the call the TV's own ExtService uses), which sees the
  * final picture: apps, 4K video and HDMI inputs, without touching the GPU.
  *
- * The HAL latches the requested position once per displayed frame and returns the pixel of the position latched
- * at the last vsync, i.e. normally the one asked for in the previous call. So each point is asked for twice,
- * one frame apart: whichever latch the second answer comes from, it belongs to that point. That allows about one
- * point per frame, so the segments are read round-robin, one point each, and every new value is emitted.
+ * The hardware captures the pixel at the asked position when the panel's scan-out passes that line, and a call
+ * returns the last capture: normally the point asked in the previous call. With the HAL's vsync time the daemon
+ * times each ask from the scan (see [Scan]): one ask per point, about one per panel frame (~120 a second at 120 Hz),
+ * each answer belonging to the point asked before; answers the timing can't vouch for are dropped. Without vsync
+ * times it asks for each point twice, a panel frame apart, and keeps the second answer. The segments are read
+ * round-robin, one point each, and every new value is emitted.
  *
  * With several points per segment, each round reads the next of them, spread along the segment's edge; the
  * segment's colour is the mean of its last readings, so a small object over one point no longer recolours the
@@ -28,22 +30,35 @@ import kotlin.concurrent.thread
  *   F z rrggbb rrggbb ... after each read: z is the segment just read (-1 if the read failed), then one colour
  *                         per segment along the strip path: left bottom->top, top left->right, right top->bottom,
  *                         and with 4 sides bottom right->left
+ *                         With "trace" (for recording over ADB, not read by the service) each F line also ends with
+ *                         "@<µs> <k> <rrggbb>": System.nanoTime in µs, the point read and its own pixel.
  *   S <text>              stats, about once per second
  *   E <text>              a problem the service should show
  */
 object PixelDaemon {
-    /** Below this luma a sample counts as black when looking for letterbox bars. */
-    private const val DARK = 24
-    /** How often the black-bar probes run; they take one read per round, so they never stall the stream. */
-    private const val BAR_CHECK_MS = 20_000L
     private const val HEX = "0123456789abcdef"
     /** At most this many points per segment. */
     private const val MAX_POINTS = 4
-    /** A point whose reading moves this far (luma, 0..255) from its own last one is a cut. */
+    /**
+     * A point whose reading moves this far from its own last one is a cut: in luma, or in any one channel
+     * (a change of hue at the same brightness, e.g. red to green, is a cut as well, not a slow mean).
+     */
     private const val CUT_LUMA = 64
+    private const val CUT_CHANNEL = 96
 
     private var controller = 0
+    private var trace = false
+    /** Wait between the two asks of one point: one panel frame plus a margin. */
     private var frameMs = 21L
+    /** The service's estimate from Android's refresh rate; used when the HAL can't tell the panel's own. */
+    private var fallbackFrameMs = 21L
+    /**
+     * How often the vsync time is asked again. The scan timing is extrapolated from it in between, so even with the
+     * measured period a short interval keeps the error small (and a new source's timing is picked up quickly).
+     */
+    private const val VSYNC_CHECK_MS = 500L
+    /** Margin over one panel frame; measured on the TV: 0 wrong reads in 200 at 7..11 ms for 8.33 ms frames. */
+    private const val LATCH_MARGIN_NS = 1_500_000L
 
     @JvmStatic
     fun main(args: Array<String>) {
@@ -51,17 +66,20 @@ object PixelDaemon {
         val h = args[1].toInt()
         val sides = args[2].toInt()
         val segments = args[3].toInt()
-        frameMs = args[4].toLong()
+        fallbackFrameMs = args[4].toLong()
+        frameMs = fallbackFrameMs
         val perSegment = args.getOrNull(5)?.toIntOrNull()?.coerceIn(1, MAX_POINTS) ?: 1
+        trace = args.getOrNull(6) == "trace"
         thread(name = "stdin", isDaemon = true) { readCommands(w, h) }
 
         if (!RenderHal.connect()) {
             emit("E render HAL not found")
             return
         }
-        // Wake on time after each one-frame sleep (init allows every process nice down to -20).
+        // Wake on time for each panel frame (init allows every process nice down to -20).
         runCatching { android.os.Process.setThreadPriority(-10) }
         controller = RenderHal.openController()
+        scan = Scan(h)
         Runtime.getRuntime().addShutdownHook(Thread { runCatching { RenderHal.closeController(controller) } })
         try {
             loop(w, h, sides, segments, perSegment)
@@ -69,6 +87,13 @@ object PixelDaemon {
             runCatching { RenderHal.closeController(controller) }
         }
     }
+
+    /**
+     * Sets [frameMs] from the panel's own frame period. The panel may run at 120 Hz while Android says 60, and the
+     * latch follows the panel: waiting a 60 Hz frame there reads at ~46 points/s instead of ~80.
+     */
+    internal fun waitFor(periodNs: Long?, fallback: Long): Long =
+        if (periodNs == null) fallback else (periodNs + LATCH_MARGIN_NS + 999_999L) / 1_000_000L
 
     /** The rectangle to read instead of the whole picture, set from stdin; null: the whole picture. */
     @Volatile private var region: Rect? = null
@@ -91,75 +116,110 @@ object PixelDaemon {
         return Rect(l, t, (x + rw).coerceIn(l + 1, w), (y + rh).coerceIn(t + 1, h))
     }
 
+    /** One point to read: point [k] of segment [seg], or a black-bar probe (seg = -1); [gen]: the point layout. */
+    private class Job(val seg: Int, val k: Int, val x: Int, val y: Int, val gen: Int)
+
     private fun loop(w: Int, h: Int, sides: Int, segments: Int, perSegment: Int) {
-        var bars = Bars(0, 0)
-        var candidate = bars
+        // Black bars are looked for all the time, one read per round (about 8 a second), so a film's bars are
+        // found within a few seconds whatever their size, and the stream never stalls for them.
+        val scanner = BlackBars(w, h)
         var area = region
-        fun area() = area ?: Rect(bars.x, bars.y, w - bars.x, h - bars.y)
+        fun area() = area ?: scanner.bars.let { Rect(it.x, it.y, w - it.x, h - it.y) }
         var points = samplePoints(area(), w, h, sides, segments, perSegment)
+        /** Bumped whenever the points move: an answer for a point of an older layout is dropped. */
+        var gen = 0
         var round = 0
         val colours = IntArray(segments)
         val recent = Array(segments) { IntArray(perSegment) }
         val pointsRead = IntArray(segments)
-        val probePoints = barProbePoints(w, h)
-        val probeSamples = IntArray(probePoints.size)
-        var probeIdx = -1
-        var nextBarCheck = System.currentTimeMillis() + BAR_CHECK_MS / 2
+        /** A bar probe was asked and its answer hasn't come yet. */
+        var probing = false
+        var nextVsyncCheck = 0L
         var reads = 0
         var failed = 0
         var statsStart = System.nanoTime()
         val line = StringBuilder(8 * segments + 6)
+        var pending: Job? = null
+        var closed = false
 
-        while (true) {
+        fun relayout() {
+            points = samplePoints(area(), w, h, sides, segments, perSegment)
+            pointsRead.fill(0) // readings of the old layout don't belong to the new one
+            gen++
+        }
+
+        /** The answer [px] (null: failed or unclear) for [job]. */
+        fun handle(job: Job, px: Int?) {
+            if (job.seg < 0) {
+                probing = false
+                if (job.gen == gen && area == null && scanner.answer(px)) relayout()
+                return
+            }
+            if (job.gen != gen) return
+            val s = job.seg
+            reads++
+            if (px == null) failed++ else colours[s] = remember(recent[s], pointsRead, s, job.k, px)
+            line.setLength(0)
+            line.append("F ").append(if (px == null) -1 else s)
+            for (c in colours) {
+                line.append(' ')
+                for (shift in 20 downTo 0 step 4) line.append(HEX[c shr shift and 0xf])
+            }
+            if (trace) {
+                line.append(" @").append(System.nanoTime() / 1000).append(' ').append(job.k).append(' ')
+                val p = px ?: 0
+                for (shift in 20 downTo 0 step 4) line.append(HEX[p shr shift and 0xf])
+            }
+            emit(line.toString())
+            if (System.out.checkError()) closed = true // the service closed the stream
+        }
+
+        fun run(job: Job) {
+            if (vsyncPeriod > 0) {
+                // One ask per panel frame: its answer belongs to the point asked before it.
+                val px = ask(job.x, job.y)
+                pending?.let { handle(it, px) }
+                pending = job
+            } else {
+                pending?.let { handle(it, null) } // its answer would have come with the next ask
+                pending = null
+                handle(job, read(job.x, job.y))
+            }
+        }
+
+        while (!closed) {
             if (region != area) {
                 area = region
-                points = samplePoints(area(), w, h, sides, segments, perSegment)
-                pointsRead.fill(0) // readings of the old area don't belong to the new one
+                scanner.restart()
+                relayout()
+            }
+            if (System.currentTimeMillis() >= nextVsyncCheck) {
+                updateVsync()
+                nextVsyncCheck = System.currentTimeMillis() + VSYNC_CHECK_MS
+            }
+            // Two bar probes per round (half way and at the end), each once the last one's answer is in: it comes
+            // with the next ask. About 15 probes a second for ~12 % of the reads.
+            fun probe() {
+                if (area != null || probing) return
+                val (px, py) = scanner.next()
+                probing = true
+                run(Job(-1, 0, px, py, gen))
             }
             val k = round++ % perSegment
             for (s in 0 until segments) {
-                val px = read(points[s][k].x, points[s][k].y)
-                if (px == null) {
-                    failed++
-                } else {
-                    colours[s] = remember(recent[s], pointsRead, s, k, px)
-                }
-                reads++
-                line.setLength(0)
-                line.append("F ").append(if (px == null) -1 else s)
-                for (c in colours) {
-                    line.append(' ')
-                    for (shift in 20 downTo 0 step 4) line.append(HEX[c shr shift and 0xf])
-                }
-                emit(line.toString())
-                if (System.out.checkError()) return // the service closed the stream
+                run(Job(s, k, points[s][k].x, points[s][k].y, gen))
+                if (closed) return
+                if (s == segments / 2 - 1) probe()
             }
-
-            // Amortize bar checks: probe at most 1 point per round so the frame stream never stalls
-            if (probeIdx == -1 && area == null && System.currentTimeMillis() >= nextBarCheck) {
-                probeIdx = 0
-            }
-            if (probeIdx in probePoints.indices) {
-                val px = read(probePoints[probeIdx].x, probePoints[probeIdx].y)
-                probeSamples[probeIdx] = px ?: 0
-                probeIdx++
-                if (probeIdx >= probePoints.size) {
-                    val seen = evaluateBars(w, h, probeSamples) ?: bars
-                    if (seen == candidate && seen != bars && area == null) {
-                        bars = seen
-                        points = samplePoints(area(), w, h, sides, segments, perSegment)
-                        pointsRead.fill(0)
-                    }
-                    candidate = seen
-                    probeIdx = -1
-                    nextBarCheck = System.currentTimeMillis() + BAR_CHECK_MS
-                }
-            }
+            probe()
 
             val now = System.nanoTime()
             if (now - statsStart >= 1_000_000_000L) {
                 val secs = (now - statsStart) / 1e9
-                emit(String.format(Locale.ROOT, "S reads=%.1f failed=%d bars=%d,%d", reads / secs, failed, bars.x, bars.y))
+                emit(String.format(
+                    Locale.ROOT, "S reads=%.1f failed=%d bars=%d,%d sync=%d", reads / secs, failed, scanner.bars.x, scanner.bars.y,
+                    if (vsyncPeriod > 0) 1 else 0,
+                ))
                 if (failed > 0 && failed >= reads) emit("E pixel reads failing")
                 reads = 0
                 failed = 0
@@ -168,11 +228,49 @@ object PixelDaemon {
         }
     }
 
-    /** The pixel at one point: ask, wait one displayed frame, ask again and keep the second answer. */
+    /** The pixel at one point without the vsync clock: ask, wait one panel frame, ask again, keep the second. */
     private fun read(x: Int, y: Int): Int? {
         RenderHal.pixel(controller, x, y)
         Thread.sleep(frameMs)
         return RenderHal.pixel(controller, x, y)
+    }
+
+    /** The panel frame; 0: not known, use [read]. */
+    private var vsyncPeriod = 0L
+    /** The panel's scan-out timing; period 0 until the HAL has given it. */
+    private var scan = Scan(2160)
+    /** Line of the last point asked (-1: none) and when that ask ended (System.nanoTime). */
+    private var askedY = -1
+    private var askedAt = 0L
+
+    private fun updateVsync() {
+        val v = RenderHal.vsync(controller)
+        // The HAL stamps vsync with CLOCK_MONOTONIC; a stamp far from now means another clock: don't schedule on it.
+        val sane = v != null && kotlin.math.abs(System.nanoTime() - v.at) < 1_000_000_000L
+        if (sane) {
+            scan.sync(v!!.at, v.period)
+            vsyncPeriod = scan.period
+        } else {
+            vsyncPeriod = 0
+        }
+        frameMs = waitFor(v?.period, fallbackFrameMs)
+    }
+
+    /**
+     * Asks for one point when the scan-out allows (see [Scan]) and returns the answer, which is the pixel of the
+     * point asked before. Null when the HAL failed or the timing shows the answer may not be that point's.
+     */
+    private fun ask(x: Int, y: Int): Int? {
+        val t = scan.askTime(System.nanoTime(), y, askedY, askedAt)
+        val wait = t - System.nanoTime()
+        if (wait > 0) java.util.concurrent.locks.LockSupport.parkNanos(wait)
+        val t0 = System.nanoTime()
+        val px = RenderHal.pixel(controller, x, y)
+        val t1 = System.nanoTime()
+        val trusted = scan.trusted(t0, t1, y, askedY, askedAt)
+        askedY = y
+        askedAt = t1
+        return if (trusted) px else null
     }
 
     /**
@@ -186,7 +284,7 @@ object PixelDaemon {
      */
     internal fun remember(recent: IntArray, seen: IntArray, s: Int, k: Int, px: Int): Int {
         val bit = 1 shl k
-        val cut = seen[s] and bit != 0 && kotlin.math.abs(luma(px) - luma(recent[k])) >= CUT_LUMA
+        val cut = seen[s] and bit != 0 && isCut(recent[k], px)
         if (seen[s] == 0 || cut) {
             recent.fill(px)
             seen[s] = bit
@@ -200,13 +298,18 @@ object PixelDaemon {
         return ((r + n / 2) / n shl 16) or ((g + n / 2) / n shl 8) or ((b + n / 2) / n)
     }
 
+    private fun isCut(a: Int, b: Int): Boolean {
+        if (kotlin.math.abs(luma(a) - luma(b)) >= CUT_LUMA) return true
+        for (shift in intArrayOf(16, 8, 0)) {
+            if (kotlin.math.abs((a shr shift and 0xff) - (b shr shift and 0xff)) >= CUT_CHANNEL) return true
+        }
+        return false
+    }
+
     private data class Point(val x: Int, val y: Int)
 
     /** A part of the panel, [l, r) x [t, b). */
     internal data class Rect(val l: Int, val t: Int, val r: Int, val b: Int)
-
-    /** Width of pillarbox bars (x) and height of letterbox bars (y), in panel pixels. */
-    private data class Bars(val x: Int, val y: Int)
 
     /**
      * [perSegment] points per segment inside [area] (the picture without black bars, or the demo video), spread
@@ -238,24 +341,6 @@ object PixelDaemon {
                 Point(p.x.coerceIn(0, w - 1), p.y.coerceIn(0, h - 1))
             }
         }
-    }
-
-    private fun barProbePoints(w: Int, h: Int): List<Point> = listOf(
-        Point(w / 2, h / 2),
-        Point(w / 3, h / 2),
-        Point(w / 5, h * 6 / 100),
-        Point(w / 5, h * 94 / 100),
-        Point(w / 5, h * 16 / 100),
-        Point(w * 5 / 100, h / 2),
-        Point(w * 95 / 100, h / 2)
-    )
-
-    private fun evaluateBars(w: Int, h: Int, samples: IntArray): Bars? {
-        if (luma(samples[0]) <= DARK && luma(samples[1]) <= DARK) return null
-        val topDark = luma(samples[2]) <= DARK && luma(samples[3]) <= DARK
-        val scope = topDark && luma(samples[4]) > DARK
-        val sideDark = luma(samples[5]) <= DARK && luma(samples[6]) <= DARK
-        return Bars(if (sideDark) w * 125 / 1000 else 0, if (scope) h * 128 / 1000 else if (topDark) h * 6 / 100 else 0)
     }
 
     private fun luma(px: Int?): Int {

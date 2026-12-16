@@ -59,8 +59,9 @@ class Ddp(private val onReachable: (ip: String, reachable: Boolean) -> Unit) {
 
     /**
      * Sends one frame, one 0xRRGGBB per LED. A frame equal to the last one is sent twice more (in case a packet
-     * was lost) and then only every [KEEPALIVE_MS], which keeps WLED in realtime mode: a still picture costs
-     * 4 packets a second instead of 120.
+     * was lost) and then every [KEEPALIVE_MS]. That keeps WLED in realtime mode and, more importantly, keeps the
+     * TV's Wi-Fi radio awake: with a packet only every 250 ms its power save let the first frames of a change wait
+     * up to ~300 ms (measured: ping to WLED 6 ms with steady traffic, 50-60 ms mean / 300 ms max without).
      *
      * A strip longer than [LEDS_PER_PACKET] is split into several packets with the DDP data offset set; only the
      * last one has the push flag, so WLED shows the frame once.
@@ -177,7 +178,10 @@ class Ddp(private val onReachable: (ip: String, reachable: Boolean) -> Unit) {
         const val LEDS_PER_PACKET = 480
         /** An unchanged frame is sent this many more times... */
         const val REPEATS = 2
-        /** ...and then this often. WLED leaves realtime mode 2.5 s after the last packet. */
-        const val KEEPALIVE_MS = 250L
+        /**
+         * ...and then this often: about 50 small packets a second, enough to keep the TV's Wi-Fi out of power save.
+         * (WLED itself would leave realtime mode only 2.5 s after the last packet.)
+         */
+        const val KEEPALIVE_MS = 20L
     }
 }

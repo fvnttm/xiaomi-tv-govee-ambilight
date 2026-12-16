@@ -86,29 +86,37 @@ class ColourEngineTest {
     }
 
     @Test
-    fun cutToBlackDarkensZonesNotReadYetTogether() {
+    fun aCutToBlackFadesEachZoneAtTheCutPace() {
         val t = readAll(0x969696, 0) + 2_000
         at(t, 0)
         engine.onReading(0, 0x000000, t)
-        assertTrue("one jump is not a cut", at(t + 20, 5)[0] > 149f)
         engine.onReading(1, 0x000000, t + 20)
-        val end = t + 20 + s.cutMs.toLong() + 10
-        for (z in listOf(0, 1, 5, 13)) assertTrue("zone $z dark", at(end, z)[0] <= 15f)
+        assertTrue("a zone not read yet keeps its colour", at(t + 40, 5)[0] > 149f)
+        engine.onReading(5, 0x000000, t + 40) // read after the cut was found: no slow release
+        val end = t + 40 + s.cutMs.toLong() + 10
+        for (z in listOf(0, 1, 5)) assertTrue("zone $z dark", at(end, z)[0] <= 15f)
+        assertTrue("its release would still glow", Smoothing.STANDARD.releaseMs > s.cutMs * 3)
     }
 
     @Test
-    fun cutToBrighterKeepsEachZonesHue() {
-        val t = readAll(0x281408, 0) + 2_000 // 40, 20, 8
-        at(t, 0)
-        engine.onReading(0, 0xa0502a, t)
-        engine.onReading(1, 0xa0502a, t + 20)
-        val c = at(t + 600, 7)
-        assertTrue("brighter: ${c[0]}", c[0] > 100f)
-        assertEquals("same hue (r:g)", 2f, c[0] / c[1], 0.1f)
+    fun aChangeInPartOfThePictureLeavesTheRestAlone() {
+        // A menu: dark sides, a grey header in the top middle; a row of red posters scrolls past the bottom edge.
+        val start = IntArray(zones) { z -> if (z == 4) 0x7b7a73 else 0x000000 }
+        for (z in 0 until zones) { at(z * 10L, 0); engine.onReading(z, start[z], z * 10L) }
+        var t = 2_000L
+        for (z in 9 until zones) { at(t, 0); engine.onReading(z, 0xc01010, t); t += 10 }
+        for (time in t..t + 600 step 8) {
+            for (z in 0 until 9) {
+                val c = at(time, z)
+                for (ch in 0 until 3) {
+                    assertEquals("zone $z unchanged at $time", (start[z] shr (16 - 8 * ch) and 0xff).toFloat(), c[ch], 0.5f)
+                }
+            }
+        }
     }
 
     @Test
-    fun readingAfterACutWinsOverThePrediction() {
+    fun aReadingAfterACutGoesWhereItSays() {
         val t = readAll(0x969696, 0) + 2_000
         at(t, 0)
         engine.onReading(0, 0x000000, t)
@@ -152,7 +160,10 @@ class ColourEngineTest {
             return o[0][0]
         }
         assertTrue("gliding lags: ${after(true)} < ${after(false)}", after(true) < after(false) - 3f)
-        assertEquals("only the spring: half way after 110 ms", 110f, after(false), 1.5f)
+        // Only the spring: a critically damped step from rest, 110 ms after the reading.
+        val wt = ColourEngine.omega(Smoothing.STANDARD.attackMs) * 110f
+        val spring = 100f + 20f * (1f - (1f + wt) * kotlin.math.exp(-wt))
+        assertEquals("only the spring after 110 ms", spring, after(false), 1.5f)
     }
 
     @Test
@@ -168,13 +179,5 @@ class ColourEngineTest {
         assertEquals(0, ColourEngine.OUTPUT[0])
         assertEquals(64, ColourEngine.OUTPUT[128])
         assertEquals(255, ColourEngine.OUTPUT[255])
-    }
-
-    @Test
-    fun scaleKeepsHueWhenClipping() {
-        val c = ColourEngine.scale(0x804020, 3f) // would be 384, 192, 96
-        assertEquals(255, c shr 16 and 0xff)
-        assertEquals(128, c shr 8 and 0xff)
-        assertEquals(64, c and 0xff)
     }
 }

@@ -63,13 +63,18 @@ import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
 import kotlin.math.exp
 
+/** Picture aspect for the ADB-only black-bar test screen. */
+internal var testRatio = 2.39f
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         startForegroundService(Intent(this, AmbilightService::class.java))
         val config = Config(this)
-        // For tests over ADB: am start -n local.ambilight/.MainActivity --es open picture|latency|wled
+        // For tests over ADB: am start -n local.ambilight/.MainActivity --es open picture|latency|wled|bars
+        // (bars: --es ratio 2.39)
         val open = intent.getStringExtra("open")
+        testRatio = intent.getStringExtra("ratio")?.toFloatOrNull() ?: 2.39f
         fun send(action: String) = startService(Intent(this, AmbilightService::class.java).setAction(action))
         setContent {
             App(config, open, onSegmentTest = { send(AmbilightService.ACTION_TEST) }) { send(AmbilightService.ACTION_WHITE) }
@@ -106,6 +111,7 @@ private fun App(config: Config, open: String?, onSegmentTest: () -> Unit, onWhit
     when (sub) {
         "picture" -> TestPicture { sub = null }
         "latency" -> LatencyTest { sub = null }
+        "bars" -> TestBars(testRatio) { sub = null }
         "wled" -> WledScreen(settings, onPick = { device ->
             change(settings.copy(
                 espIp = device.ip,
@@ -407,6 +413,13 @@ private fun PicturePage(s: Settings, status: Status.State, change: (Settings) ->
             "Jasność całej taśmy. Liczona przed zaokrągleniem do 8 bitów, więc nie dodaje schodków w ciemnych scenach.",
             onFocus, onStep = { d -> change(s.copy(brightness = (s.brightness + 10 * d).coerceIn(10, 100))) },
         )
+        Explained(
+            "sensitivity", "Czułość na ciemne kolory", s.sensitivity.label,
+            "Ile światła dają ciemne kolory przy krawędzi: nocne niebo, ciemne wnętrza, przygaszone menu. Niska: " +
+                "jak sama krzywa diod, ciemne kolory ledwo widać na ścianie. Wysoka: świecą wyraźnie. Barwa zostaje " +
+                "ta sama, jasne kolory zmieniają się niewiele, a czerń dalej gasi taśmę.",
+            onFocus, onStep = { d -> change(s.copy(sensitivity = next(Sensitivity.entries, s.sensitivity, d))) },
+        )
         Section("Odczyt obrazu")
         Explained(
             "sampling", "Próbkowanie strefy", s.sampling.label,
@@ -433,7 +446,33 @@ private fun PicturePage(s: Settings, status: Status.State, change: (Settings) ->
             "Po włączeniu telewizora albo Ambilight taśma rozjaśnia się łagodnie do obrazu.",
             onFocus, onStep = { d -> change(s.copy(fadeInMs = next(Config.FADE_IN_MS, s.fadeInMs, d))) },
         )
-    }, extra = { focus -> if (focus?.key == "smoothing") SmoothingChart(s.smoothing) })
+    }, extra = { focus ->
+        when (focus?.key) {
+            "smoothing" -> SmoothingChart(s.smoothing)
+            "sensitivity" -> SensitivityChart(s.sensitivity)
+        }
+    })
+}
+
+/** Light of the strip against the picture's brightness for each sensitivity; the chosen one in the accent. */
+@Composable
+private fun SensitivityChart(chosen: Sensitivity) {
+    Canvas(Modifier.fillMaxWidth().height(70.dp)) {
+        val w = size.width
+        val h = size.height
+        drawLine(Line, Offset(0f, h - 1), Offset(w, h - 1), 1.dp.toPx())
+        for (p in Sensitivity.entries.sortedBy { it == chosen }) {
+            val path = Path()
+            for (i in 0..100) {
+                val v = 255f * i / 100f
+                val light = (v / 255f) * (v / 255f) * Picture.lift(floatArrayOf(v, v, v), p.gamma)
+                val px = w * i / 100f
+                val py = h - 2 - light * (h - 6)
+                if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+            }
+            drawPath(path, if (p == chosen) Accent else Line, style = Stroke(width = (if (p == chosen) 2.5f else 1.5f).dp.toPx()))
+        }
+    }
 }
 
 private fun seconds(ms: Int) = if (ms == 0) "od razu" else "${"%.1f".format(ms / 1000f).removeSuffix(",0").removeSuffix(".0")} s"

@@ -11,6 +11,7 @@ import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
+import android.net.wifi.WifiManager
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
@@ -51,7 +52,11 @@ class AmbilightService : Service() {
     /** The last frame sent while following the picture, for the fade-out; null once dark. */
     @Volatile private var lastLeds: IntArray? = null
     private val wake = java.lang.Object()
+    /** Asks Wi-Fi not to power-save while the strip follows the picture (see Ddp.KEEPALIVE_MS for the fallback). */
+    private var wifiLock: WifiManager.WifiLock? = null
 
+    /** Panel size of the running session, for describing the picture format. */
+    @Volatile private var panel = Pair(3840, 2160)
     private var lastFrameLog = 0L
     private var lastSubtitleLog = 0L
 
@@ -117,6 +122,11 @@ class AmbilightService : Service() {
             addAction(Intent.ACTION_SCREEN_OFF)
         })
         config.prefs.registerOnSharedPreferenceChangeListener(prefsListener)
+        wifiLock = runCatching {
+            getSystemService(WifiManager::class.java)
+                .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "Ambilight:ddp")
+                .apply { setReferenceCounted(false); acquire() }
+        }.onFailure { Log.w(TAG, "no Wi-Fi low-latency lock", it) }.getOrNull()
         getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, null)
         thread(name = "supervisor", isDaemon = true) { supervise() }
     }
@@ -141,6 +151,7 @@ class AmbilightService : Service() {
         config.prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
         getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
         unregisterReceiver(screenReceiver)
+        runCatching { wifiLock?.release() }
         restartSession()
         // Network calls are not allowed on the main thread.
         thread(name = "shutdown") {
@@ -239,6 +250,7 @@ class AmbilightService : Service() {
             // before the next vsync returns the previous point (measured; without the margin colours flicker).
             // The session restarts when the refresh rate changes.
             val frameMs = kotlin.math.ceil(1000.0 / display.refreshRate).toInt() + 2
+            panel = Pair(mode.physicalWidth, mode.physicalHeight)
             val command = adb.daemonCommand(mode.physicalWidth, mode.physicalHeight, settings.sides, frameMs, settings.sampling.points)
             d.open(command).use { stream ->
                 // While the app is open, read only its demo video. Writes go to a local socket: not on the UI thread.
@@ -308,7 +320,7 @@ class AmbilightService : Service() {
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
         val zoneColours = Array(SEGMENTS) { FloatArray(3) }
         var leds = IntArray(0)
-        val dither = Picture.Dither()
+        val levels = Picture.Levels()
         val white = Array(SEGMENTS) { FloatArray(3) { 255f } }
         val frameGains = FloatArray(3)
         val startedAt = SystemClock.elapsedRealtime()
@@ -322,17 +334,16 @@ class AmbilightService : Service() {
                 ddp.sendTest(s.ledCount, s.reverse, s.offset)
             } else {
                 if (leds.size != s.ledCount) leds = IntArray(s.ledCount)
-                var moving = engine.current(now, zoneColours)
+                engine.current(now, zoneColours)
                 // The strip comes up softly when a session starts (TV on, Ambilight switched on).
                 val fadeIn = if (s.fadeInMs <= 0) 1f else ((now - startedAt).toFloat() / s.fadeInMs).coerceIn(0f, 1f)
-                if (fadeIn < 1f) moving = true
                 val g = gains
                 for (c in 0 until 3) frameGains[c] = g[c] * fadeIn * fadeIn
                 val showWhite = white()
-                // Dither only while colours move: a still picture then gives identical frames, which Ddp drops.
+                // Steady levels: a still picture gives identical frames, which Ddp drops.
                 Picture.leds(
                     if (showWhite) white else zoneColours, leds, s.reverse, s.offset.mod(s.ledCount), frameGains,
-                    dither.takeIf { moving && !showWhite },
+                    levels.takeIf { !showWhite }, s.sensitivity.gamma,
                 )
                 ddp.sendFrame(leds)
                 if (!showWhite) lastLeds = leds.copyOf()
@@ -376,31 +387,35 @@ class AmbilightService : Service() {
         val ms = settings.fadeOutMs
         if (ms <= 0) return
         val out = IntArray(from.size)
+        val levels = Picture.Levels().apply { seed(from) }
         val start = SystemClock.elapsedRealtime()
         while (true) {
             val x = (SystemClock.elapsedRealtime() - start).toFloat() / ms
             if (x >= 1f) break
-            // shortcut: plain rounding, no dithering; the last steps near black may show, fine for a 1-4 s fade.
             val k = (1f - x) * (1f - x)
             for (i in from.indices) {
-                val c = from[i]
-                out[i] = (Math.round((c shr 16 and 0xff) * k) shl 16) or
-                    (Math.round((c shr 8 and 0xff) * k) shl 8) or Math.round((c and 0xff) * k)
+                var rgb = 0
+                for (c in 0 until 3) rgb = (rgb shl 8) or levels.level(i * 3 + c, i, (from[i] shr (16 - 8 * c) and 0xff) * k)
+                out[i] = rgb
             }
             ddp.sendFrame(out)
             Thread.sleep(FRAME_NS / 1_000_000)
         }
     }
 
-    /** "S reads=47.5 failed=0 bars=0,276" -> "odczyt sprzętowy, 48 punktów/s, pasy filmowe pominięte" */
+    /** "S reads=117.5 failed=0 bars=0,276" -> "odczyt sprzętowy, 118 punktów/s, obraz 2.39:1, pasy pominięte" */
     private fun describeStats(line: String): String {
         val fields = line.substring(2).split(' ').associate { it.substringBefore('=') to it.substringAfter('=') }
         val reads = fields["reads"]?.toFloatOrNull()?.let { Math.round(it) } ?: 0
-        val bars = fields["bars"]?.split(',')?.any { it != "0" } == true
+        val bars = fields["bars"]?.split(',')?.mapNotNull { it.toIntOrNull() }?.takeIf { it.size == 2 && it.any { b -> b != 0 } }
         val failed = fields["failed"]?.toIntOrNull() ?: 0
         return buildString {
             append("odczyt sprzętowy, $reads punktów/s")
-            if (bars) append(", pasy filmowe pominięte")
+            if (bars != null) {
+                val (w, h) = panel
+                val ratio = (w - 2f * bars[0]) / (h - 2f * bars[1]).coerceAtLeast(1f)
+                append(String.format(java.util.Locale.ROOT, ", obraz %.2f:1, pasy pominięte", ratio))
+            }
             if (failed > 0) append(", $failed nieudanych odczytów")
         }
     }

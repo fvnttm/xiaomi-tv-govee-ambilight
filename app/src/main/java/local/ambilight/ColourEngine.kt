@@ -5,15 +5,15 @@ import kotlin.math.exp
 
 /** How softly the strip follows the picture. Times are to 90 % of a change; the change itself starts at once. */
 enum class Smoothing(val label: String, val attackMs: Float, val releaseMs: Float, val cutMs: Float) {
-    DYNAMIC("dynamiczna", 150f, 500f, 100f),
-    STANDARD("standardowa", 250f, 700f, 120f),
-    CALM("spokojna", 500f, 1200f, 200f),
+    DYNAMIC("dynamiczna", 80f, 300f, 80f),
+    STANDARD("standardowa", 130f, 450f, 90f),
+    CALM("spokojna", 280f, 800f, 150f),
 }
 
 /**
  * Turns zone readings into the colours the strip shows over time.
  *
- * Each zone is read only about 3 times a second. Jumping to a reading and holding it until the next one looks like
+ * Each zone is read only about 7 times a second. Jumping to a reading and holding it until the next one looks like
  * a staircase, so every channel of every zone instead follows its newest reading like a critically damped spring:
  *  - a new reading only moves the target; the channel keeps its speed, so motion flows on without stop-and-go;
  *  - it starts moving in the very next frame, and reaches 90 % of the way in [Smoothing.attackMs] when getting
@@ -26,12 +26,15 @@ enum class Smoothing(val label: String, val attackMs: Float, val releaseMs: Floa
  *  - near-black readings set the target to off, and the zone fades there at the release pace (no hard switch).
  *
  * Works on the picture's own (gamma-encoded) 8-bit values, so a fade looks even and ends visibly at black. The
- * LED curve, mixing between zones in light and dithering come at the end ([Picture.leds]).
+ * LED curve, mixing between zones in light and the choice of 8-bit levels come at the end ([Picture.leds]).
  *
- * Cuts and fades: when several fresh readings in a row change brightness the same way, the zones not read yet get
- * that brightness change at once, keeping their own hue (zones that were dark take the mean colour of the fresh
- * readings). All of them move at [Smoothing.cutMs], together, in one smooth motion; a later real reading only
- * redirects that motion.
+ * Cuts and fades: when several fresh readings in a row change brightness the same way, the zones that showed it, and
+ * every zone's next reading, move at [Smoothing.cutMs] in both directions, so a cut to a dark scene doesn't fade
+ * out slowly at the release pace. Each zone still goes only where its own reading says. Zones not read yet are not
+ * guessed: a change over part of the picture (a row of posters scrolling past the bottom edge, a bright object
+ * coming in) looks just like the start of a cut, and giving its colour or brightness to the rest of the strip lit
+ * up zones that were dark and flashed the whole strip with every row. With every zone read within ~0.15 s, a guess
+ * would win little anyway.
  *
  * Thread-safe: readings arrive on the session thread, [current] is called by the render thread.
  */
@@ -44,8 +47,10 @@ class ColourEngine(private val zones: Int) {
     private val glideFrom = Array(zones) { FloatArray(3) }
     private val glideAt = LongArray(zones)
     private val glideMs = LongArray(zones)
-    /** The zone is following a cut: both directions move at the cut pace until its next real reading. */
+    /** The zone is following a cut: both directions move at the cut pace until its next reading. */
     private val cutPace = BooleanArray(zones)
+    /** A cut was found before the zone was read again: its next reading is part of it. */
+    private val cutNext = BooleanArray(zones)
     /** The zone's last reading was black: it fades out at [toBlack] when that is set. */
     private val heading0 = BooleanArray(zones)
     private var steppedTo = Long.MIN_VALUE
@@ -55,10 +60,10 @@ class ColourEngine(private val zones: Int) {
     private val readAt = LongArray(zones) { Long.MIN_VALUE }
     private val dark = BooleanArray(zones) { true }
 
-    private data class Change(val zone: Int, val at: Long, val oldLuma: Float, val newLuma: Float, val colour: Int)
+    private data class Change(val at: Long, val oldLuma: Float, val newLuma: Float)
     private val recent = ArrayDeque<Change>()
     private var lastCutAt = Long.MIN_VALUE / 2
-    /** When the change behind the last cut began: zones last read before it were given its prediction. */
+    /** When the change behind the last cut began: zones last read before it are only catching up with it. */
     private var lastCutSince = Long.MIN_VALUE
 
     private var attack = omega(Smoothing.STANDARD.attackMs)
@@ -87,6 +92,7 @@ class ColourEngine(private val zones: Int) {
             pos[z].fill(0f); vel[z].fill(0f); goal[z].fill(0f); glideFrom[z].fill(0f)
             glideAt[z] = 0; glideMs[z] = 0
             cutPace[z] = false
+            cutNext[z] = false
             heading0[z] = false
             lastReading[z] = -1; readAt[z] = Long.MIN_VALUE; dark[z] = true
         }
@@ -105,7 +111,8 @@ class ColourEngine(private val zones: Int) {
         val previousAt = readAt[zone]
         lastReading[zone] = gated
         readAt[zone] = now
-        cutPace[zone] = false
+        cutPace[zone] = cutNext[zone] && now - lastCutAt <= CUT_FOLLOW_MS
+        cutNext[zone] = false
         heading0[zone] = gated == 0
         val big = maxOf(
             abs((gated shr 16 and 0xff) - goal[zone][0]),
@@ -116,14 +123,11 @@ class ColourEngine(private val zones: Int) {
         setTarget(zone, gated, now, if (big || gated == 0 || !glide) 0L else interval)
 
         // A zone whose last reading is older than the last cut is only catching up with it: its jump is that
-        // same cut, not a new one (counting it would apply the cut's brightness change a second time).
-        if (previous >= 0 && previousAt >= lastCutSince) detectCut(zone, luma(previous), gated, now)
+        // same cut, not a new one.
+        if (previous >= 0 && previousAt >= lastCutSince) detectCut(luma(previous), gated, now)
     }
 
-    /**
-     * The colour of every zone at [now], in picture values 0..255. Returns whether anything is still moving
-     * (the output dithers only then, so a still picture still gives identical frames).
-     */
+    /** The colour of every zone at [now], in picture values 0..255. Returns whether anything is still moving. */
     @Synchronized
     fun current(now: Long, out: Array<FloatArray>): Boolean {
         step(now)
@@ -195,40 +199,25 @@ class ColourEngine(private val zones: Int) {
         return colour
     }
 
-    private fun detectCut(zone: Int, oldLuma: Float, colour: Int, now: Long) {
-        recent.addLast(Change(zone, now, oldLuma, luma(colour), colour))
+    private fun detectCut(oldLuma: Float, colour: Int, now: Long) {
+        recent.addLast(Change(now, oldLuma, luma(colour)))
         while (recent.size > CUT_WINDOW) recent.removeFirst()
         if (now - lastCutAt < CUT_HOLD_MS) return
         val jumps = recent.filter { abs(it.newLuma - it.oldLuma) >= CUT_JUMP }
-        val down = jumps.filter { it.newLuma < it.oldLuma }
-        val up = jumps.filter { it.newLuma > it.oldLuma }
         val found = when {
-            down.size >= CUT_READINGS -> down
-            up.size >= CUT_READINGS -> up
+            jumps.count { it.newLuma < it.oldLuma } >= CUT_READINGS -> jumps.filter { it.newLuma < it.oldLuma }
+            jumps.count { it.newLuma > it.oldLuma } >= CUT_READINGS -> jumps.filter { it.newLuma > it.oldLuma }
             else -> return
         }
         lastCutAt = now
         recent.clear()
-
         val since = found.minOf { it.at }
         lastCutSince = since
-        val oldMean = found.map { it.oldLuma }.average().toFloat()
-        val newMean = found.map { it.newLuma }.average().toFloat()
-        val toBlack = newMean <= BLACK_ON
-        val ratio = ((newMean + 4f) / (oldMean + 4f)).coerceIn(MIN_RATIO, MAX_RATIO)
-        fun mean(shift: Int) = Math.round(found.map { (it.colour shr shift and 0xff).toFloat() }.average()).toInt()
-        val meanColour = (mean(16) shl 16) or (mean(8) shl 8) or mean(0)
         for (z in 0 until zones) {
-            val last = lastReading[z]
-            if (last < 0) continue
-            cutPace[z] = true // the readings that showed the cut move with the rest, in one motion
-            if (readAt[z] >= since) continue // read since the change began: it has its real colour
-            val predicted = when {
-                toBlack -> 0
-                ratio > 1f && luma(last) < 16f -> meanColour // was dark, so no hue of its own
-                else -> scale(last, ratio)
-            }
-            setTarget(z, predicted, now, 0)
+            if (lastReading[z] < 0) continue
+            // Read since the change began: on its way to its new reading, now at the cut pace. The rest: their
+            // next reading.
+            if (readAt[z] >= since) cutPace[z] = true else cutNext[z] = true
         }
     }
 
@@ -260,8 +249,8 @@ class ColourEngine(private val zones: Int) {
         const val CUT_READINGS = 2
         /** After a cut, the next one can be detected only after this long. */
         const val CUT_HOLD_MS = 40L
-        const val MIN_RATIO = 0.1f
-        const val MAX_RATIO = 3f
+        /** A zone's next reading is part of a cut only this soon after it (a round takes ~0.15 s). */
+        const val CUT_FOLLOW_MS = 400L
 
         /** LED curve: picture value -> light (PWM fraction). WLED applies none to realtime data by default. */
         const val OUTPUT_GAMMA = 2.0
@@ -271,14 +260,5 @@ class ColourEngine(private val zones: Int) {
         fun luma(c: Int) = 0.299f * (c shr 16 and 0xff) + 0.587f * (c shr 8 and 0xff) + 0.114f * (c and 0xff)
 
         fun maxChannel(c: Int) = maxOf(c shr 16 and 0xff, c shr 8 and 0xff, c and 0xff)
-
-        /** Brightness times [ratio], same hue: if a channel would pass 255, all are scaled down together. */
-        fun scale(c: Int, ratio: Float): Int {
-            val r = (c shr 16 and 0xff) * ratio
-            val g = (c shr 8 and 0xff) * ratio
-            val b = (c and 0xff) * ratio
-            val k = maxOf(1f, maxOf(r, g, b) / 255f)
-            return (Math.round(r / k) shl 16) or (Math.round(g / k) shl 8) or Math.round(b / k)
-        }
     }
 }

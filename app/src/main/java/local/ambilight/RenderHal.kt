@@ -15,6 +15,7 @@ object RenderHal {
     private const val DESC = "vendor.mediatek.hardware.render.IRender"
     private const val TX_CLOSE_CONTROLLER = 5
     private const val TX_GET_PIXEL_INFO = 49
+    private const val TX_GET_VSYNC_INFO = 60
     private const val TX_OPEN_CONTROLLER = 69
 
     private lateinit var hal: IBinder
@@ -73,6 +74,25 @@ object RenderHal {
         call(TX_CLOSE_CONTROLLER) { it.writeInt(controller) }.recycle()
     }
 
+    /**
+     * The panel's real frame period in ns, from GetVsyncInfo, or null if the reply doesn't look right.
+     * Android may report 60 Hz while the panel (and so the pixel capture) runs at 120 Hz.
+     * Reply ints: 1, size, eRet, 1, size(20), timestamp (long), period (long).
+     */
+    fun vsyncPeriodNs(controller: Int): Long? = vsync(controller)?.period
+
+    /** The last vsync's time (the HAL's clock, ns) and the frame period (ns). */
+    data class Vsync(val at: Long, val period: Long)
+
+    fun vsync(controller: Int): Vsync? = runCatching {
+        val r = ints(TX_GET_VSYNC_INFO) { it.writeInt(controller) }
+        if (r.size < 9 || r[2] != 0) return null
+        val at = (r[5].toLong() and 0xffffffffL) or (r[6].toLong() shl 32)
+        val period = (r[7].toLong() and 0xffffffffL) or (r[8].toLong() shl 32)
+        if (period !in 4_000_000L..50_000_000L) return null
+        Vsync(at, period)
+    }.getOrNull()
+
     fun writePixelRequest(p: Parcel, controller: Int, x: Int, y: Int) {
         p.writeInt(controller)
         p.writeInt(1)  // non-null ST_PIXEL_POSITION
@@ -82,8 +102,8 @@ object RenderHal {
     }
 
     /**
-     * GetPixelInfo as 0xRRGGBB, or null if the HAL reports an error. The answer is the pixel at the position the
-     * HAL latched at the last displayed frame, normally the one asked for in the previous call (see PixelDaemon).
+     * GetPixelInfo as 0xRRGGBB, or null if the HAL reports an error. The answer is the last pixel the hardware
+     * captured, at the position of an earlier call once the scan-out passed its line (see Scan).
      */
     fun pixel(controller: Int, x: Int, y: Int): Int? {
         val r = call(TX_GET_PIXEL_INFO) { writePixelRequest(it, controller, x, y) }

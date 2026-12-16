@@ -10,6 +10,17 @@ enum class Sampling(val label: String, val points: Int) {
     PRECISE("dokładne", 4),
 }
 
+/**
+ * How much light dark colours give. The strip's light follows the zone's brightest channel to this power (2: the
+ * LED curve itself, where a colour at 40 of 255 gives only 2.5 % of the light and is hardly seen on the wall next
+ * to the picture); a lower power lifts dark colours. The hue stays: all channels of a zone are lifted together.
+ */
+enum class Sensitivity(val label: String, val gamma: Float) {
+    LOW("niska", 2.0f),
+    MEDIUM("średnia", 1.7f),
+    HIGH("wysoka", 1.4f),
+}
+
 /** Everything the user can set, read once so the render thread doesn't query preferences 120 times a second. */
 data class Settings(
     val enabled: Boolean,
@@ -38,6 +49,8 @@ data class Settings(
     /** How long the strip fades out on standby or when switched off, and in when it starts (ms, 0: at once). */
     val fadeOutMs: Int,
     val fadeInMs: Int,
+    /** How much light dark colours give. */
+    val sensitivity: Sensitivity,
     /** Index into [Calibration.walls] and [Calibration.whitePoints]. */
     val wall: Int,
     val whitePoint: Int,
@@ -70,6 +83,7 @@ class Config(context: Context) {
         sampling = enumOf("sampling", Sampling.entries) ?: Sampling.BALANCED,
         fadeOutMs = prefs.getInt("fade_out_ms", 2000).let { if (it in FADE_OUT_MS) it else 2000 },
         fadeInMs = prefs.getInt("fade_in_ms", 1000).let { if (it in FADE_IN_MS) it else 1000 },
+        sensitivity = enumOf("sensitivity", Sensitivity.entries) ?: Sensitivity.MEDIUM,
         wall = prefs.getInt("wall", 0).coerceIn(Calibration.walls.indices),
         whitePoint = prefs.getInt("white_point", 1).coerceIn(Calibration.whitePoints.indices),
         gainR = prefs.getInt("gain_r", 100).coerceIn(MIN_GAIN, 100),
@@ -97,6 +111,7 @@ class Config(context: Context) {
         .putString("sampling", s.sampling.name)
         .putInt("fade_out_ms", s.fadeOutMs)
         .putInt("fade_in_ms", s.fadeInMs)
+        .putString("sensitivity", s.sensitivity.name)
         .putInt("wall", s.wall)
         .putInt("white_point", s.whitePoint)
         .putInt("gain_r", s.gainR)
