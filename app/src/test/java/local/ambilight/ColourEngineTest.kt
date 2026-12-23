@@ -180,4 +180,110 @@ class ColourEngineTest {
         assertEquals(64, ColourEngine.OUTPUT[128])
         assertEquals(255, ColourEngine.OUTPUT[255])
     }
+
+    // ---- Read often (scan order: 25-250 readings per zone a second) ----
+
+    /**
+     * Replays a picture whose grey level is [picture] (ms -> 0..255) through a new engine, each zone read every
+     * [every] ms (zones spread over that time), and returns zone 0's output every 8 ms up to [until].
+     */
+    private fun replay(every: Long, until: Long, profile: Smoothing = Smoothing.STANDARD, picture: (Long) -> Int): List<Float> {
+        val e = ColourEngine(zones).apply { setSmoothing(profile) }
+        val o = Array(zones) { FloatArray(3) }
+        val next = LongArray(zones) { z -> z * every / zones }
+        val result = ArrayList<Float>()
+        var t = 0L
+        while (t <= until) {
+            for (z in 0 until zones) {
+                while (next[z] <= t) {
+                    val v = picture(next[z]).coerceIn(0, 255)
+                    e.onReading(z, (v shl 16) or (v shl 8) or v, next[z])
+                    next[z] += every
+                }
+            }
+            e.current(t, o)
+            result += o[0][0]
+            t += 8
+        }
+        return result
+    }
+
+    /** First output frame (8 ms each) from [from] ms on at or below [level]. */
+    private fun List<Float>.firstAtOrBelow(level: Float, from: Long): Long =
+        (from / 8 until size).first { this[it.toInt()] <= level } * 8 - from
+
+    @Test
+    fun aFastFadeToBlackIsAsQuickWhenZonesAreReadOften() {
+        // Grey 150, then a fade to black over 300 ms at 3 s.
+        val fade = { t: Long -> if (t < 3_000) 150 else (150 - (t - 3_000) * 150 / 300).toInt() }
+        val slow = replay(133, 5_000, picture = fade).firstAtOrBelow(15f, 3_000) // one point per frame
+        val fast = replay(25, 5_000, picture = fade).firstAtOrBelow(15f, 3_000) // scan order
+        assertTrue("read often: $fast ms to 10 %, read every 133 ms: $slow ms", fast <= slow + 16)
+        // Counted in readings, the cut pace ended at the next reading and the fade crawled at the release pace.
+        assertTrue("near the cut pace, not the release pace: $fast ms", fast < 400)
+    }
+
+    @Test
+    fun aCutIsFollowedAtOnceWhenZonesAreReadOften() {
+        val cut = { t: Long -> if (t < 3_000) 150 else 0 }
+        val slow = replay(133, 5_000, picture = cut).firstAtOrBelow(15f, 3_000)
+        val fast = replay(25, 5_000, picture = cut).firstAtOrBelow(15f, 3_000)
+        assertTrue("read often: $fast ms, every 133 ms: $slow ms", fast <= slow)
+        assertTrue("within the cut pace and a reading: $fast ms", fast <= s.cutMs + 25 + 16)
+    }
+
+    @Test
+    fun aSpotChangingFastInOneZoneIsNotACut() {
+        // Zone 3 flickers between dark and bright many times a second (a strobe in a corner); the rest is still.
+        val e = ColourEngine(zones).apply { setSmoothing(Smoothing.STANDARD) }
+        val o = Array(zones) { FloatArray(3) }
+        for (z in 0 until zones) e.onReading(z, 0x646464, z.toLong())
+        for (t in 0L..2_000L step 8) e.current(t, o)
+        var t = 2_000L
+        while (t < 3_000) {
+            e.onReading(3, if ((t / 40) % 2 == 0L) 0xf0f0f0 else 0x141414, t)
+            e.current(t, o)
+            t += 5
+        }
+        for (z in 0 until zones) if (z != 3) assertEquals("zone $z unchanged", 100f, o[z][0], 0.5f)
+        // Zone 0 reads again, unchanged: it must not be pulled along at the cut pace either.
+        e.onReading(0, 0x646464, 3_000)
+        e.current(3_100, o)
+        assertEquals(100f, o[0][0], 0.5f)
+    }
+
+    @Test
+    fun unevenReadingsOfASlowFadeGiveASmoothRamp() {
+        // A slow fade from 60 to 120 over 2 s, read in bursts: three readings within 6 ms, then nothing for 120 ms.
+        val e = ColourEngine(zones).apply { setSmoothing(Smoothing.STANDARD) }
+        val o = Array(zones) { FloatArray(3) }
+        fun v(t: Long) = (60 + (t - 1_000).coerceIn(0, 2_000) * 60 / 2_000).toInt()
+        val outs = ArrayList<Float>()
+        var next = 0L
+        for (t in 0L..4_000L step 2) {
+            if (t >= next) {
+                for (k in 0 until 3) { val c = v(t + k * 2); e.onReading(0, (c shl 16) or (c shl 8) or c, t + k * 2) }
+                next = t + 126
+            }
+            if (t % 8 == 0L) { e.current(t, o); outs += o[0][0] }
+        }
+        // Between 1.3 s and 2.9 s the strip rises steadily: no stalls (a frame that doesn't rise) and no jumps.
+        val steps = (1_300 / 8 until 2_900 / 8).map { outs[it + 1] - outs[it] }
+        val mean = steps.average().toFloat()
+        assertTrue("rises", mean > 0.15f)
+        for (st in steps) assertTrue("steady: $st vs mean $mean", st > mean * 0.3f && st < mean * 2.5f)
+    }
+
+    @Test
+    fun aStillPictureReadOftenStaysStill() {
+        val e = ColourEngine(zones).apply { setSmoothing(Smoothing.STANDARD) }
+        val o = Array(zones) { FloatArray(3) }
+        for (t in 0L..3_000L step 4) {
+            e.onReading((t / 4 % zones).toInt(), 0x3c5a78, t)
+            if (t % 8 == 0L) e.current(t, o)
+        }
+        assertTrue("settled", !e.current(3_008, o))
+        assertEquals(60f, o[5][0], 0.05f)
+        assertEquals(120f, o[5][2], 0.05f)
+    }
 }

@@ -10,6 +10,7 @@ class CalibrationTest {
         enabled = true, reverse = false, sides = 4, filterSubtitles = true, offset = 0, espIp = "", espName = "",
         ledCount = 72, brightness = 100, smoothing = Smoothing.STANDARD, blackFadeMs = 0, glide = true,
         sampling = Sampling.BALANCED,
+        speed = ReadSpeed.STANDARD,
         fadeOutMs = 2000, fadeInMs = 1000, sensitivity = Sensitivity.MEDIUM, wall = 0, whitePoint = 1,
         gainR = 100, gainG = 100, gainB = 100,
     )

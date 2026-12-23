@@ -259,13 +259,17 @@ private fun ColumnScope.StartPage(s: Settings, status: Status.State, change: (Se
         LivePreview(status.segments, s.sides, Modifier.width(480.dp).height(290.dp).clip(RoundedCornerShape(14.dp)).background(ScreenColour), ring = 26.dp)
         Column(Modifier.weight(1f).height(290.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             StatusCard("Obraz", status.picture, Modifier.weight(1f))
-            StatusCard("Taśma", status.strip, Modifier.weight(1f))
+            StatusCard("Taśma", status.strip, Modifier.weight(1f), extra = status.wifi, extraOk = status.wifiOk)
             StatusCard("ADB", status.adb, Modifier.weight(1f))
         }
     }
     if (status.problem.isNotEmpty()) {
         Spacer(Modifier.height(10.dp))
         Problem(status.problem)
+    }
+    if (status.note.isNotEmpty()) {
+        Spacer(Modifier.height(10.dp))
+        Note(status.note)
     }
     Spacer(Modifier.height(14.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -293,13 +297,30 @@ private fun ColumnScope.StartPage(s: Settings, status: Status.State, change: (Se
     )
 }
 
+/** [extra]: one more short line under the value (Wi-Fi to WLED), in the warning colour unless [extraOk]. */
 @Composable
-private fun StatusCard(label: String, value: String, modifier: Modifier) {
+private fun StatusCard(label: String, value: String, modifier: Modifier, extra: String = "", extraOk: Boolean = true) {
     Column(modifier.fillMaxWidth().background(Panel, RoundedCornerShape(12.dp)).padding(horizontal = 14.dp, vertical = 10.dp)) {
         Text(label.uppercase(), color = TextMuted, fontSize = 10.sp, letterSpacing = 1.sp)
         Spacer(Modifier.height(3.dp))
         Text(value, color = TextPrimary, fontSize = 13.sp, lineHeight = 17.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (extra.isNotEmpty()) {
+            Text(
+                extra, color = if (extraOk) TextMuted else Warning, fontSize = 13.sp, lineHeight = 17.sp, maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
+}
+
+/** Something the app did by itself that is worth knowing, not a problem. */
+@Composable
+private fun Note(text: String) {
+    Text(
+        text,
+        Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(8.dp)).padding(horizontal = 12.dp, vertical = 8.dp),
+        color = TextPrimary, fontSize = 13.sp, lineHeight = 18.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
+    )
 }
 
 @Composable
@@ -421,6 +442,14 @@ private fun PicturePage(s: Settings, status: Status.State, change: (Settings) ->
             onFocus, onStep = { d -> change(s.copy(sensitivity = next(Sensitivity.entries, s.sensitivity, d))) },
         )
         Section("Odczyt obrazu")
+        Explained(
+            "speed", "Szybkość odczytu", s.speed.label,
+            "Ile punktów obrazu na sekundę czyta aplikacja: im więcej, tym wcześniej taśma reaguje na zmianę. " +
+                "Standardowa: ok. 120/s, punkt na klatkę. Szybka: ok. 250/s, kilka punktów na klatkę. Maksymalna: do " +
+                "ok. 400/s. Przy ciężkim filmie 4K mniej, bo telewizor jest zajęty. Szybsze tryby zajmują nieco więcej " +
+                "procesora telewizora.",
+            onFocus, onStep = { d -> change(s.copy(speed = next(ReadSpeed.entries, s.speed, d))) },
+        )
         Explained(
             "sampling", "Próbkowanie strefy", s.sampling.label,
             "Każda strefa jest czytana po kolei w ${s.sampling.points} " +

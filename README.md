@@ -30,9 +30,11 @@ been tried.
 3. **Reading the picture.** `PixelDaemon` calls `IRender`:
    - `OpenController` (code 69);
    - `GetPixelInfo` (code 49) for points near the edges of 14 zones round the picture. With *Próbkowanie strefy*
-     at 2 or 4 points, each round reads the next point of every zone, spread along the zone's edge at two depths;
-     the zone's colour is the mean of its last readings, so a small object on one point doesn't recolour the whole
-     zone. A reading far from that mean (luma 64 of 255) replaces the others at once, so cuts stay fast;
+     at 2 or 4 points, each zone has that many points, spread along the zone's edge at two depths; the zone's colour
+     is the mean of their last readings, so a small object on one point doesn't recolour the whole zone. A reading
+     far from that mean (luma 64 of 255) replaces the others at once, so cuts stay fast. *Szybkość odczytu* chooses
+     how the calls are timed: one point per panel frame (*standardowa*, ~120 points/s), or several per frame in scan
+     order (*szybka*, *maksymalna*, up to ~400/s; see [Reading faster](#reading-faster-several-points-per-frame));
    - `CloseController` (code 5).
 4. **Colours.** Each zone reading goes through a little extra saturation and an optional subtitle filter (the
    two middle zones of the bottom edge), then into `ColourEngine` (see below).
@@ -43,11 +45,35 @@ been tried.
    small packets a second): with fewer, the TV's Wi-Fi goes into power save and the first frames of a change
    arrive up to ~300 ms late. The service also holds a low-latency Wi-Fi lock while it runs. `Ddp` switches WLED on and off through its JSON API
    (`POST /json/state`).
+6. **Keeping the radio on its channel.** A Wi-Fi scan takes the TV's radio off its channel for ~250 ms at a time
+   over ~5 s; frames wait and then arrive together, so the strip stands still and jumps. On this TV the system
+   settings app scans every 10 s with no Settings screen open, for hours: whenever its process starts (at boot, or
+   when Android restarts it after freeing memory), Xiaomi's preload resumes the main Settings page without a
+   screen, and that page's Wi-Fi tracker keeps scanning, because a foreground service of the app keeps it looking
+   "visible". The strip then stutters 5 s out of every 10. It ends when any Settings screen is opened, or with the
+   process.
+   While the strip runs, the service pings WLED 4 times a second (a TCP knock on a closed port), and `WifiGuard`
+   looks, as the shell user over its own short ADB connection, within 5 s after a slow ping (10 s when Settings
+   had no Wi-Fi tracker at its last look) and once a minute: whether Settings runs a Wi-Fi tracker thread, and if
+   so, the scan log (`dumpsys wifiscanner`). Settings is stopped with `am stop-app com.android.tv.settings` only
+   when all of these hold: it asked for a second scan within 30 s, and again after it was first seen idle (so
+   scans made while the user was in Settings don't count); a ping stalled within 30 s (the scans hurt the strip;
+   not, say, on Ethernet); no activity of Settings exists in any task (menus, Wi-Fi password entry, remote
+   pairing, a storage format...), no window of it has focus, the home screen isn't showing, it runs no service
+   but its idle ones, and the TV's setup is complete; the last stop was over 5 minutes ago. After 3 stops in an
+   hour it only says so. `force-stop` is used only if the process outlives `stop-app`: it would also cancel the
+   app's alarms and keep its boot receiver off until Settings is opened. What stopping costs: until the next boot
+   no "<device> connected" toasts for Bluetooth audio, and the accessories list may be stale. Opening any
+   Settings screen once after the TV starts also ends the scanning, without stopping anything.
+   Any other app that keeps scanning is named in the log and on the start screen. Android itself skips its own
+   scans while the strip streams. Google Play services scans once for the Assistant's location about every 30
+   minutes (~3 s of stutter each); turning off location on the TV (Settings → Privacy → Location) ends that.
 
 ### Transitions and delay
 
-The hardware gives about one point per frame, so each of the 14 zones is read only every ~0.12 s. `ColourEngine`
-keeps the strip quick and smooth anyway:
+At one point per frame each of the 14 zones is read only every ~0.12 s; reading in scan order, 10 to 70 times a
+second depending on the zone and on how busy the TV is, and unevenly. `ColourEngine` keeps the strip quick and smooth
+either way, and everything in it is measured in time, not in readings, so it behaves the same at every speed:
 
 - **Continuous motion, like a spring.** Each channel of each zone follows its newest reading like a critically
   damped spring: a new reading only moves the target, the channel keeps its speed, so there is no "jump, then wait
@@ -56,11 +82,15 @@ keeps the strip quick and smooth anyway:
   *release* time, per channel. In a change of colour the new one comes in quickly while the old one fades out, so
   the light passes through a bright mix instead of dimming half way.
 - **Gliding small changes.** A reading within 32 (of 255) of the target (slow fades, pans, grain) glides the
-  target there over the time until the zone's next reading, so a gradual change stays gradual. Bigger changes
-  move the target at once.
-- **Cuts and fades.** When two of the last three readings change brightness a lot the same way, the zones that
-  showed it and every zone's next reading move at the *cut* pace in both directions, so a cut to a dark scene
-  doesn't fade out slowly at the release pace. Each zone still goes only where its own reading says: zones not
+  target there over the longest of the zone's last four gaps between readings, so a gradual change stays gradual
+  even when readings come in bursts (gliding over the last gap, a burst of three readings in 6 ms and then 120 ms
+  of nothing gave a staircase; over their mean, the speed still varied 4x). Bigger changes move the target at once.
+- **Cuts and fades.** Each reading is compared with the zone's reading ~110 ms earlier (its previous one at one
+  point per frame). When two of the last three such changes, in different zones, go the same way by 48 of 255 or
+  more, the zones that showed it and every zone's next reading move at the *cut* pace in both directions for
+  150 ms, so a cut to a dark scene doesn't fade out slowly at the release pace. (Counted in readings, as before,
+  read 40 times a second a quick fade to black changed too little from one reading to the next to count, and the
+  cut pace ended with the zone's next reading 25 ms later: fades to black crawled at the release pace.) Each zone still goes only where its own reading says: zones not
   read yet are not guessed. An earlier version gave them the cut's brightness change (or, if they were dark, the
   new readings' mean colour) at once. A change over only part of the picture looks just like the start of a cut,
   so while scrolling a menu every row of posters passing the bottom edge lit the whole strip, dark zones
@@ -97,7 +127,9 @@ Profiles (**Płynność** in the app), times to 90 %:
 | *spokojna* (calm) | 280 ms | 800 ms | 150 ms |
 
 The profiles were made quicker once the zones were read ~8 times a second instead of ~3: the spring no longer has
-to hide long gaps between readings (earlier: 150/500/100, 250/700/120 and 500/1200/200 ms).
+to hide long gaps between readings (earlier: 150/500/100, 250/700/120 and 500/1200/200 ms). At one point per frame
+the engine still gives the same strip as before it was made independent of the reading rate: replaying 89 s of a
+film both ways, the light differs by at most ~2/255.
 
 Simulated on the real `ColourEngine` with the TV's reading rhythm (`LatencySimulationTest`), from a full-screen
 black/white change: the strip starts moving (10 %) after a median **~43 / 51 / 59 ms**, and reaches 90 % after
@@ -131,6 +163,55 @@ The period `GetVsyncInfo` reports is the nominal one. With a 59.94 Hz HDMI sourc
 a second. The daemon therefore measures the real period from the vsync times themselves and asks for a fresh
 vsync time every 0.5 s. Measured on HDMI with `HalProbe scantest`: 33 % wrong answers with the reported period
 and a 2 s resync (zones flickered or stayed dark), 0 in ~4800 with the measured one. More controllers don't help, because the HAL hands out the same handle.
+
+### Reading faster: several points per frame
+
+One point per frame leaves most of each frame unused: a call takes ~1.2 ms of the 8.34. *Szybka* and *maksymalna*
+read **in scan order**: each call asks for a point whose line the scan passes soon *after* the call is over, and the
+next call starts once it has. Then every call still returns the point asked before it, several times a frame.
+
+**What one call does.** `GetPixelInfo` goes through the HAL (`MI_RENDER_GetPixelInfo` in `libmi3_hwc_hal.so`) to
+one DRM ioctl (`MTK_TV_GET_VIDEO_PXM_REPORT_SIZE`, in `mediatek-drm-tv.ko`): it points the hardware pixel monitor
+(PXM) at the position (capture point `TCON_BEFORE_MOD`, the picture as it goes to the panel), fires it, sleeps in
+`usleep_range(0, 1000)`, and reads the monitor's report. (`/dev/dri/card0` is not open to the shell user, so the HAL
+is the only way.) The sleep ends at the next timer interrupt on its CPU: on an idle CPU after the full 1 ms.
+
+**Timing.** Line `y` is scanned `0.0126 + y / 2160 * 0.9636` of a frame after the HAL's vsync time (fitted per line).
+The fire comes ~80-160 us after a call starts, the report is read as late as ~40 us before it returns. An answer is
+kept only if the previous point's line passed at least 10 us before this call started, and this point's own line
+did not pass between 10 us before the start and the report (`Scan.captured`, `Scan.risky`). Allowing the line up to
+35 us after the start, as the fire would, gave bursts of wrong answers whenever the line times were off by a few
+tens of microseconds (18 in ~12000 such calls); with 10 us before, **0 wrong in ~35000** checked on a picture whose
+colour tells the line (`PatternActivity`, debug build), at both speeds, for ~2 % fewer answers.
+
+**Which point next** (`PixelDaemon.choose`). Each call's duration at each part of the frame and of the 4 ms
+scheduler tick is learnt as it goes (`Durations`). Of the points whose call is at least 80 % likely to be over
+before the scan reaches their line, the daemon asks the one with the best score: how long ago its zone was read
+(plus 0.3 of how long ago the point itself was), times answers per time (the chance of a clean call over the time
+until the next one can start). The sides can be read at any line; the top only right after vsync and the bottom
+right before, where one call fits per frame and calls stall most. Picking the most efficient point instead, as a
+first version did, read the bottom zones ~6 times a second, fewer than one point per frame does, and with only
+the zone's age counted, one point of a zone was read 50 times a second and its other point almost never, so half of
+the zone's mean went stale (two-stage changes, wrong colours).
+
+*Maksymalna* also wakes every CPU right after each call starts (`Ticks`), so the driver's sleep ends early (calls
+~0.5 ms instead of ~1.2), and spins the last 60 us before a call to start it on time. (A thread per CPU ticking every
+30 us all the time did the same for ~1.5 cores of CPU time.)
+
+Measured on the TV (2 points per zone, readings a second; CPU: extra over *standardowa*, of 400 %):
+
+| | test picture | home screen | 4K60 film (YouTube) | per zone, film: top / bottom / sides | CPU |
+|---|---|---|---|---|---|
+| *standardowa* | ~117 | ~117 | ~110-117 | 8 / 8 / 8 | |
+| *szybka* | ~250-280 | ~240-270 | ~110-175 | 8-10 / 9-11 / 10-20 | +~20 % |
+| *maksymalna* | ~290-420 | ~270-390 | ~150-180 | 8-10 / 10-13 / 16-24 | +~35 % |
+
+The rates vary with the TV's state: the same test picture gave ~290 or ~420 at *maksymalna* an hour apart, with the
+calls themselves taking longer (fewer under 0.3 ms). A 4K60 film keeps the TV ~70 % busy (YouTube, the decoder, the
+compositor), and calls take ~3 times longer, so the gain there is smaller. Replayed through the real `ColourEngine` (`SpeedReplayTest`: 89 s of the film read at
+*maksymalna*, against the same readings thinned to what one point per frame would have seen), the strip follows the
+picture **~60-150 ms earlier** (top ~150, sides ~105, bottom ~90, corners ~60), with the same ripple (1.0-1.4 %
+round its 100 ms mean) and a little more change of speed (jerk +5-10 %: it follows more of the picture's own motion).
 
 ### Black bars
 
@@ -217,6 +298,8 @@ goes to the background, the daemon reads the whole picture again. `tools/make_de
   Builds before this setting had *Reakcja*: *szybka* (fast) becomes *dynamiczna*, *płynna* (smooth) *standardowa*.
 - **Filtr napisów** (subtitle filter) stops white and yellow subtitles from lighting the middle of the bottom edge.
   It works with 4 sides only.
+- **Szybkość odczytu** (reading speed): *standardowa* (default) one point per panel frame, ~120 a second; *szybka*
+  and *maksymalna* several per frame, up to ~280 and ~400 a second, for some more CPU time (see Reading faster).
 - **Próbkowanie strefy** (zone sampling): *szybkie* 1 point per zone, *zrównoważone* 2 (default), *dokładne* 4.
   A cut is a point that changes a lot since its own last reading; points of one zone that simply differ (a bright
   window and a dark wall) are averaged, not taken for a cut.
@@ -232,10 +315,11 @@ goes to the background, the daemon reads the whole picture again. `tools/make_de
 
 ## Limitations
 
-- **Speed.** About 105 zone readings per second at 120 Hz (one point per panel frame, ~12 % of them for the black bars), so each of the 14 zones is read
+- **Speed.** At *standardowa*, about 105 zone readings per second at 120 Hz (one point per panel frame, ~12 % of them for the black bars), so each of the 14 zones is read
   about 7-8 times a second. A cut reaches every zone within one round of reads (~0.15 s), each then moving at the
   cut pace; a colour change in one spot of the screen shows when its zone is read, on average after ~0.07 s. A change of hue at the same
-  brightness counts as a cut too, so it isn't averaged with the old colour.
+  brightness counts as a cut too, so it isn't averaged with the old colour. In scan order the sides are read 15-70
+  times a second, the top and bottom ~10-20 (one call fits around vsync per frame), fewer while the TV is busy.
 - **ADB.** Network debugging has to stay on. This TV turns it back on by itself after a restart.
   - Android withdraws the approval for a key after 7 days without use. If the TV hasn't been on for over a week,
     the approval dialog comes back.
@@ -243,8 +327,13 @@ goes to the background, the daemon reads the whole picture again. `tools/make_de
     `adb shell settings put global adb_allowed_connection_time 0`.
 - **Security.** Port 5555 is open on the local network; a new device always needs approval on the TV screen. The
   WLED JSON API is plain HTTP on the local network, so the app allows unencrypted traffic.
-- **Wi-Fi.** Check the network from the TV: `adb shell ping -c 50 <esp-ip>`. Times above ~20 ms or big jumps
-  usually mean the ESP32 is saving power: in WLED, *Config → WiFi Setup*, tick **Disable WiFi sleep**.
+- **Wi-Fi.** The start screen shows the slowest ping to WLED of the last 5 s under *Taśma* (normally a few ms).
+  Times of 50-300 ms in bursts mean the TV is scanning: see who asks with
+  `adb shell "dumpsys wifiscanner | grep addSingleScanRequest | tail"`. The app stops the settings app when it
+  scans in the background (see above); other apps it only names. Steady slow times from the TV and from other
+  devices usually mean the ESP32 is saving power: in WLED, *Config → WiFi Setup*, tick **Disable WiFi sleep**.
+  An open WLED page (its live preview sends the LEDs over a WebSocket every 40 ms) also loads the single-core
+  ESP32-C3. An Ethernet cable to the TV takes its Wi-Fi out of the path altogether.
 - **UDP.** A lost packet is simply replaced by the next one, about 8 ms later. If the stream stops, WLED goes
   back to its own state after its realtime timeout (2.5 s by default); the app switches WLED off in standby, when
   Ambilight is turned off and when the picture can't be read.
@@ -258,6 +347,43 @@ goes to the background, the daemon reads the whole picture again. `tools/make_de
 ```bash
 adb logcat -s Ambilight          # state: picture reading, strip, ADB, problems
 ```
+
+The daemon's stats go to the same log every 30 s as `reader: …`: readings a second, then per zone (`zones=`, along
+the strip path from the bottom left), calls a second, answers dropped by the timing rules (`drop`), the slowest call
+and the latest start (ms). Settings can be changed from a computer without the remote (only the shell user may):
+
+```bash
+adb shell am broadcast -n local.ambilight/.SettingsReceiver --es read_speed MAX   # STANDARD, FAST, MAX
+adb shell am broadcast -n local.ambilight/.SettingsReceiver --es sampling PRECISE # FAST, BALANCED, PRECISE
+```
+
+To check the scan-order timing, the debug build (installed as `local.ambilight.probe`, next to the app) has a
+picture whose colour tells the line: show it, stop the app, record the daemon's calls, and compare each kept answer's
+colour with the line of the point it was given to (the `C` lines: start, end, segment, point, x, y, answer, verdict,
+vsync, period):
+
+```bash
+./gradlew assembleDebug && adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb shell am start -n local.ambilight.probe/local.ambilight.PatternActivity
+adb shell am stop-app local.ambilight
+adb shell "CLASSPATH=$APK timeout 60 app_process /system/bin local.ambilight.PixelDaemon 3840 2160 4 14 19 2 speed=max trace" > calls.txt
+```
+
+A trace of real content at `speed=max` also feeds `SpeedReplayTest`, which compares it with one point per frame:
+`TRACE=$PWD/calls.txt ./gradlew testDebugUnitTest --tests local.ambilight.SpeedReplayTest --rerun -i`.
+
+Stutter shows up in the same log. Every step from the picture to the strip is timed all the time; a second in
+which one of them stalled is logged as `stall: …`, and once a minute comes a summary of the worst values
+(`timing 60 s: …`):
+
+| Value | What it is | Normal |
+|---|---|---|
+| read gap | longest time without a new reading, in the daemon | < 50 ms |
+| in gap, lag | longest time without a reading line at the service, and how late lines got there | < 50 ms, < 20 ms |
+| out gap, busy | longest time without a frame sent to WLED, and the slowest frame to compute and send | < 25 ms, < 15 ms |
+| wifi, lost | slowest ping to WLED (a TCP knock on a closed port, 4 a second), and pings without an answer | < 20 ms, 0 |
+
+The guard's actions are logged as `Wi-Fi: …`.
 
 `PixelProbe` reads the given points with the given delay, which helps with another TV model. `HalProbe` tries
 other render HAL calls that could make reading faster: local-dimming block data, `WaitVsync`, and one-call-per-frame

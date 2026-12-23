@@ -39,6 +39,12 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
+        <!-- Settings from a computer (adb shell am broadcast ...): only callers holding DUMP, i.e. the shell -->
+        <receiver
+            android:name=".SettingsReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+
         <receiver
             android:name=".BootReceiver"
             android:exported="true">
