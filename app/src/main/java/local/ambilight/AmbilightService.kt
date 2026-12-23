@@ -11,12 +11,14 @@ import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
+import android.net.wifi.WifiManager
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.Display
 import dadb.Dadb
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 const val TAG = "Ambilight"
@@ -51,13 +53,31 @@ class AmbilightService : Service() {
     /** The last frame sent while following the picture, for the fade-out; null once dark. */
     @Volatile private var lastLeds: IntArray? = null
     private val wake = java.lang.Object()
+    /** Asks Wi-Fi not to power-save while the strip follows the picture (see Ddp.KEEPALIVE_MS for the fallback). */
+    private var wifiLock: WifiManager.WifiLock? = null
 
+    /** Panel size of the running session, for describing the picture format. */
+    @Volatile private var panel = Pair(3840, 2160)
     private var lastFrameLog = 0L
     private var lastSubtitleLog = 0L
 
     /** Zone colours over time; fed by the session thread, read by the render thread. */
     private val engine = ColourEngine(SEGMENTS)
     @Volatile private var rendering = false
+
+    /** Stalls anywhere from the picture to the strip, logged when they happen. */
+    private val timing = Timing()
+    /** When the daemon's stats line was last logged (elapsedRealtime). */
+    private var statsLoggedAt = 0L
+    /** Kept across sessions, so its pause between stops of Settings holds when a session restarts. */
+    private val wifiGuard = WifiGuard()
+    /** Pings to WLED stalled: the Wi-Fi guard should look for a scanning app soon, not only at its next round. */
+    @Volatile private var guardSoon = false
+    /** When a ping to WLED last stalled (elapsedRealtime): the guard acts only on scans that hurt the strip. */
+    @Volatile private var stalledAt = Long.MIN_VALUE / 2
+    /** The guard's last finding and when (elapsedRealtime), shown on the start screen for a while. */
+    @Volatile private var guardNote = ""
+    @Volatile private var guardNoteAt = 0L
 
     /** Black frame and WLED off, so the strip doesn't fall back to its own preset when the stream stops. */
     private fun blackout() {
@@ -97,7 +117,9 @@ class AmbilightService : Service() {
             ddp.ip = new.espIp
             if (session != null) ddp.setOn()
         }
-        if (new.enabled != old.enabled || new.sides != old.sides || new.sampling != old.sampling) restartSession()
+        if (new.enabled != old.enabled || new.sides != old.sides || new.sampling != old.sampling || new.speed != old.speed) {
+            restartSession()
+        }
     }
 
     override fun onBind(intent: Intent?) = null
@@ -117,6 +139,11 @@ class AmbilightService : Service() {
             addAction(Intent.ACTION_SCREEN_OFF)
         })
         config.prefs.registerOnSharedPreferenceChangeListener(prefsListener)
+        wifiLock = runCatching {
+            getSystemService(WifiManager::class.java)
+                .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "Ambilight:ddp")
+                .apply { setReferenceCounted(false); acquire() }
+        }.onFailure { Log.w(TAG, "no Wi-Fi low-latency lock", it) }.getOrNull()
         getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, null)
         thread(name = "supervisor", isDaemon = true) { supervise() }
     }
@@ -141,6 +168,7 @@ class AmbilightService : Service() {
         config.prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
         getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
         unregisterReceiver(screenReceiver)
+        runCatching { wifiLock?.release() }
         restartSession()
         // Network calls are not allowed on the main thread.
         thread(name = "shutdown") {
@@ -232,6 +260,10 @@ class AmbilightService : Service() {
             authorised = true
             Status.set { it.copy(adb = "połączono", problem = "") }
             adb.grantPermissions(d)
+            // The render HAL logs "GetPixelInfo is called" for every read: 120 lines a second of work for the
+            // TV's logger (and a log that holds barely a minute). Its warnings and errors still get through; the
+            // property is not kept across a reboot, so it is set again for every session.
+            runCatching { d.shell("setprop log.tag.RenderHal W") }
             ddp.setOn()
             val display = getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
             val mode = display.mode
@@ -239,7 +271,10 @@ class AmbilightService : Service() {
             // before the next vsync returns the previous point (measured; without the margin colours flicker).
             // The session restarts when the refresh rate changes.
             val frameMs = kotlin.math.ceil(1000.0 / display.refreshRate).toInt() + 2
-            val command = adb.daemonCommand(mode.physicalWidth, mode.physicalHeight, settings.sides, frameMs, settings.sampling.points)
+            panel = Pair(mode.physicalWidth, mode.physicalHeight)
+            val command = adb.daemonCommand(
+                mode.physicalWidth, mode.physicalHeight, settings.sides, frameMs, settings.sampling.points, settings.speed,
+            )
             d.open(command).use { stream ->
                 // While the app is open, read only its demo video. Writes go to a local socket: not on the UI thread.
                 val sendRegion = { r: IntArray? ->
@@ -256,31 +291,53 @@ class AmbilightService : Service() {
                 Demo.region?.let(sendRegion)
                 Status.set { it.copy(picture = "uruchamianie odczytu…") }
                 engine.reset()
+                timing.reset()
                 rendering = true
+                /** This session's helper threads run while it is set; a later session has its own. */
+                val session = AtomicBoolean(true)
                 val renderer = thread(name = "render") { render() }
+                thread(name = "wifi-guard", isDaemon = true) { guardWifi(session) }
+                val probe = thread(name = "wifi-probe", isDaemon = true) { probeWifi(session) }
                 try {
                     while (alive && screenOn && settings.enabled) {
                         val line = stream.source.readUtf8Line() ?: break
                         when {
                             line.startsWith("F ") -> onFrame(line)
-                            line.startsWith("S ") -> Status.set { it.copy(picture = describeStats(line)) }
+                            line.startsWith("S ") -> {
+                                Status.set { it.copy(picture = describeStats(line)) }
+                                val now = SystemClock.elapsedRealtime()
+                                if (now - statsLoggedAt >= STATS_LOG_MS) {
+                                    statsLoggedAt = now
+                                    Log.i(TAG, "reader: ${line.substring(2)}")
+                                }
+                                for (l in timing.second(line, System.nanoTime())) {
+                                    if (l.startsWith("stall")) Log.w(TAG, l) else Log.i(TAG, l)
+                                }
+                            }
                             line.startsWith("E ") -> Status.set { it.copy(problem = line.substring(2)) }
                         }
                     }
                 } finally {
                     Demo.listener = null
+                    session.set(false)
                     rendering = false
                     renderer.join(500)
-                    Status.set { it.copy(testing = false) }
+                    probe.join(PROBE_TIMEOUT_MS + 500L) // so its last summary can't land after this
+                    Status.set { it.copy(testing = false, wifi = "", wifiOk = true, note = "") }
                 }
             }
         }
     }
 
-    /** "F z c0 c1 …": zone z was just read (-1: the read failed); c0… are the latest colours of all zones. */
+    /**
+     * "F z c0 c1 … @µs": zone z was just read (-1: the read failed); c0… are the latest colours of all zones; µs is
+     * when the daemon wrote the line (System.nanoTime / 1000).
+     */
     private fun onFrame(line: String) {
         val parts = line.split(' ')
-        if (parts.size != SEGMENTS + 2) return
+        if (parts.size != SEGMENTS + 2 && parts.size != SEGMENTS + 3) return
+        val written = parts.getOrNull(SEGMENTS + 2)?.takeIf { it.startsWith("@") }?.substring(1)?.toLongOrNull() ?: 0L
+        timing.line(System.nanoTime(), written)
         val zone = parts[1].toIntOrNull() ?: return
         val raw = IntArray(SEGMENTS) { p -> parts[p + 2].toInt(16) }
         LatencyProbe.onRead(raw)
@@ -308,13 +365,14 @@ class AmbilightService : Service() {
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
         val zoneColours = Array(SEGMENTS) { FloatArray(3) }
         var leds = IntArray(0)
-        val dither = Picture.Dither()
+        val levels = Picture.Levels()
         val white = Array(SEGMENTS) { FloatArray(3) { 255f } }
         val frameGains = FloatArray(3)
         val startedAt = SystemClock.elapsedRealtime()
         var lastPreview = 0L
         var next = System.nanoTime()
         while (rendering) {
+            val frameStart = System.nanoTime()
             val now = SystemClock.elapsedRealtime()
             val s = settings
             val testing = testing()
@@ -322,17 +380,16 @@ class AmbilightService : Service() {
                 ddp.sendTest(s.ledCount, s.reverse, s.offset)
             } else {
                 if (leds.size != s.ledCount) leds = IntArray(s.ledCount)
-                var moving = engine.current(now, zoneColours)
+                engine.current(now, zoneColours)
                 // The strip comes up softly when a session starts (TV on, Ambilight switched on).
                 val fadeIn = if (s.fadeInMs <= 0) 1f else ((now - startedAt).toFloat() / s.fadeInMs).coerceIn(0f, 1f)
-                if (fadeIn < 1f) moving = true
                 val g = gains
                 for (c in 0 until 3) frameGains[c] = g[c] * fadeIn * fadeIn
                 val showWhite = white()
-                // Dither only while colours move: a still picture then gives identical frames, which Ddp drops.
+                // Steady levels: a still picture gives identical frames, which Ddp drops.
                 Picture.leds(
                     if (showWhite) white else zoneColours, leds, s.reverse, s.offset.mod(s.ledCount), frameGains,
-                    dither.takeIf { moving && !showWhite },
+                    levels.takeIf { !showWhite }, s.sensitivity.gamma,
                 )
                 ddp.sendFrame(leds)
                 if (!showWhite) lastLeds = leds.copyOf()
@@ -340,6 +397,7 @@ class AmbilightService : Service() {
                     zoneColours.sumOf { maxOf(it[0], it[1], it[2]).toDouble() }.toFloat() / SEGMENTS / 255f,
                 )
             }
+            timing.frame(frameStart, System.nanoTime())
             if (now - lastPreview > PREVIEW_MS) {
                 lastPreview = now
                 val mode = if (testing) "test segmentów" else "ambilight"
@@ -360,6 +418,111 @@ class AmbilightService : Service() {
         }
     }
 
+    /**
+     * While [session] runs: every [GUARD_MS], and within [GUARD_SOON_MS] after a ping to WLED stalls, looks for an
+     * app that keeps the TV's radio scanning, and ends the known case (see [WifiGuard]), as the shell user.
+     */
+    private fun guardWifi(session: AtomicBoolean) {
+        var last = SystemClock.elapsedRealtime()
+        var next = last + GUARD_FIRST_MS
+        try {
+            while (session.get()) {
+                Thread.sleep(250)
+                val now = SystemClock.elapsedRealtime()
+                // After a stall: soon while Settings runs a Wi-Fi tracker, otherwise there's little to find.
+                val soon = if (wifiGuard.watching) GUARD_SOON_MS else GUARD_IDLE_SOON_MS
+                if (now < next && !(guardSoon && now - last >= soon)) continue
+                guardSoon = false
+                last = now
+                next = now + GUARD_MS
+                val found = try {
+                    // A connection of its own for each look: the session's carries the daemon's readings, which
+                    // would wait on this thread while it reads, and dadb quietly reconnects when used after closing.
+                    adb.connect().use { c ->
+                        wifiGuard.check({ command -> c.shell(command).output }, stalled = now - stalledAt < STALL_RECENT_MS)
+                    }
+                } catch (e: Exception) {
+                    if (session.get()) Log.w(TAG, "Wi-Fi guard: ${e.message}")
+                    null
+                } ?: continue
+                Log.i(TAG, "Wi-Fi: $found")
+                guardNote = found
+                guardNoteAt = SystemClock.elapsedRealtime()
+            }
+        } catch (_: InterruptedException) {
+        }
+    }
+
+    /**
+     * While [session] runs: pings WLED 4 times a second. The round trip is ~1-10 ms on a quiet radio and 50-300 ms
+     * while the TV scans; that goes to the stall log and to the strip's card, and a slow one wakes the guard.
+     */
+    private fun probeWifi(session: AtomicBoolean) {
+        var address: java.net.InetAddress? = null
+        var addressIp = ""
+        var windowMax = 0L
+        var windowAnswered = 0
+        var windowStart = SystemClock.elapsedRealtime()
+        try {
+            while (session.get()) {
+                val ip = settings.espIp
+                if (ip != addressIp) {
+                    addressIp = ip
+                    address = runCatching { java.net.InetAddress.getByName(ip) }.getOrNull()
+                }
+                val target = address
+                val t0 = System.nanoTime()
+                val answered = target != null && knock(target)
+                val ns = System.nanoTime() - t0
+                if (target != null) {
+                    timing.ping(ns, answered)
+                    if (answered) {
+                        windowMax = maxOf(windowMax, ns)
+                        windowAnswered++
+                    }
+                    // A lost ping alone may be one lost packet; a slow answer is the radio away from its channel.
+                    if (answered && ns > PROBE_STALL_NS) {
+                        stalledAt = SystemClock.elapsedRealtime()
+                        guardSoon = true
+                    }
+                }
+                val now = SystemClock.elapsedRealtime()
+                if (now - windowStart >= PROBE_SHOW_MS) {
+                    val ms = windowMax / 1_000_000
+                    val stalling = windowAnswered == 0 || ms > PROBE_STALL_NS / 1_000_000
+                    // Short: one line of the strip's card.
+                    val text = when {
+                        target == null -> ""
+                        windowAnswered == 0 -> "Wi-Fi: brak odpowiedzi WLED"
+                        stalling -> "Wi-Fi: skoki do $ms ms"
+                        else -> "Wi-Fi: do $ms ms"
+                    }
+                    val note = guardNote.takeIf { now - guardNoteAt < GUARD_NOTE_MS }.orEmpty()
+                    if (session.get()) Status.set { it.copy(wifi = text, wifiOk = target == null || !stalling, note = note) }
+                    windowMax = 0
+                    windowAnswered = 0
+                    windowStart = now
+                }
+                Thread.sleep((PROBE_MS - ns / 1_000_000).coerceAtLeast(20))
+            }
+        } catch (_: InterruptedException) {
+        }
+    }
+
+    /**
+     * One ping to WLED as a TCP connection attempt to a port it doesn't listen on, which it answers at once with a
+     * reset. (InetAddress.isReachable waits out its whole timeout whenever an ICMP echo goes unanswered, so it gave
+     * 1 s "round trips".) Returns whether WLED answered within [PROBE_TIMEOUT_MS].
+     */
+    private fun knock(address: java.net.InetAddress): Boolean = try {
+        java.net.Socket().use { it.connect(java.net.InetSocketAddress(address, PROBE_PORT), PROBE_TIMEOUT_MS) }
+        true // something listens there after all: an answer too
+    } catch (e: java.net.ConnectException) {
+        (e.cause as? android.system.ErrnoException)?.errno == android.system.OsConstants.ECONNREFUSED
+    } catch (e: java.io.IOException) {
+        false
+    }
+
     private fun testing() = SystemClock.elapsedRealtime() < testUntil
 
     private fun white() = SystemClock.elapsedRealtime() < whiteUntil
@@ -376,31 +539,35 @@ class AmbilightService : Service() {
         val ms = settings.fadeOutMs
         if (ms <= 0) return
         val out = IntArray(from.size)
+        val levels = Picture.Levels().apply { seed(from) }
         val start = SystemClock.elapsedRealtime()
         while (true) {
             val x = (SystemClock.elapsedRealtime() - start).toFloat() / ms
             if (x >= 1f) break
-            // shortcut: plain rounding, no dithering; the last steps near black may show, fine for a 1-4 s fade.
             val k = (1f - x) * (1f - x)
             for (i in from.indices) {
-                val c = from[i]
-                out[i] = (Math.round((c shr 16 and 0xff) * k) shl 16) or
-                    (Math.round((c shr 8 and 0xff) * k) shl 8) or Math.round((c and 0xff) * k)
+                var rgb = 0
+                for (c in 0 until 3) rgb = (rgb shl 8) or levels.level(i * 3 + c, i, (from[i] shr (16 - 8 * c) and 0xff) * k)
+                out[i] = rgb
             }
             ddp.sendFrame(out)
             Thread.sleep(FRAME_NS / 1_000_000)
         }
     }
 
-    /** "S reads=47.5 failed=0 bars=0,276" -> "odczyt sprzętowy, 48 punktów/s, pasy filmowe pominięte" */
+    /** "S reads=117.5 failed=0 bars=0,276" -> "odczyt sprzętowy, 118 punktów/s, obraz 2.39:1, pasy pominięte" */
     private fun describeStats(line: String): String {
         val fields = line.substring(2).split(' ').associate { it.substringBefore('=') to it.substringAfter('=') }
         val reads = fields["reads"]?.toFloatOrNull()?.let { Math.round(it) } ?: 0
-        val bars = fields["bars"]?.split(',')?.any { it != "0" } == true
+        val bars = fields["bars"]?.split(',')?.mapNotNull { it.toIntOrNull() }?.takeIf { it.size == 2 && it.any { b -> b != 0 } }
         val failed = fields["failed"]?.toIntOrNull() ?: 0
         return buildString {
             append("odczyt sprzętowy, $reads punktów/s")
-            if (bars) append(", pasy filmowe pominięte")
+            if (bars != null) {
+                val (w, h) = panel
+                val ratio = (w - 2f * bars[0]) / (h - 2f * bars[1]).coerceAtLeast(1f)
+                append(String.format(java.util.Locale.ROOT, ", obraz %.2f:1, pasy pominięte", ratio))
+            }
             if (failed > 0) append(", $failed nieudanych odczytów")
         }
     }
@@ -441,5 +608,33 @@ class AmbilightService : Service() {
 
         /** The strip gets a frame every 1/120 s: a new reading waits 4 ms on average for the next packet. */
         private const val FRAME_NS = 8_333_333L
+
+        /**
+         * The Wi-Fi guard looks this soon after a session starts, then this often (the scan log is a few hundred kB
+         * of work for system_server)...
+         */
+        private const val GUARD_FIRST_MS = 5_000L
+        private const val GUARD_MS = 60_000L
+        /**
+         * ...and after a stalled ping (every scan stalls them), once this long has passed since its last look: Settings
+         * scanning every 10 s is seen at its second scan and stopped at its third, ~20-30 s after it started.
+         */
+        private const val GUARD_SOON_MS = 5_000L
+        /** ...or this long when Settings had no Wi-Fi tracker at the last look (a slow WLED stalls every ping). */
+        private const val GUARD_IDLE_SOON_MS = 10_000L
+        /** A stalled ping this recent means scans are hurting the strip now (a scan lasts ~5 s, Settings' every 10 s). */
+        private const val STALL_RECENT_MS = 30_000L
+        /** How long the guard's last finding stays on the start screen. */
+        private const val GUARD_NOTE_MS = 10 * 60_000L
+        /** Pings to WLED: this often, waiting this long for an answer; slower than this counts as a stall. */
+        private const val PROBE_MS = 250L
+        private const val PROBE_TIMEOUT_MS = 1_000
+        /** The discard port: WLED doesn't listen on it. */
+        private const val PROBE_PORT = 9
+        private const val PROBE_STALL_NS = 50_000_000L
+        /** The ping summary under the strip's status is renewed this often. */
+        private const val PROBE_SHOW_MS = 5_000L
+        /** The daemon's stats line (readings per segment and more) goes to the log this often. */
+        private const val STATS_LOG_MS = 30_000L
     }
 }

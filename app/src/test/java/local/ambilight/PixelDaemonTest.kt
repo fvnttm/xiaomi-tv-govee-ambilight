@@ -44,4 +44,21 @@ class PixelDaemonTest {
         val c = PixelDaemon.remember(recent, seen, 0, 0, 0x000000)
         assertEquals("no slow mean towards black", 0x000000, c)
     }
+
+    @Test
+    fun aChangeOfHueAtTheSameBrightnessIsACut() {
+        val recent = IntArray(2)
+        val seen = IntArray(1)
+        PixelDaemon.remember(recent, seen, 0, 0, 0xc80000) // red
+        PixelDaemon.remember(recent, seen, 0, 1, 0xc80000)
+        val c = PixelDaemon.remember(recent, seen, 0, 0, 0x005a00) // green, about the same luma
+        assertEquals("no half red, half green mean", 0x005a00, c)
+    }
+
+    @Test
+    fun waitCoversOnePanelFramePlusAMargin() {
+        assertEquals("120 Hz panel", 10L, PixelDaemon.waitFor(8_333_333L, 19))
+        assertEquals("60 Hz panel", 19L, PixelDaemon.waitFor(16_666_667L, 19))
+        assertEquals("HAL can't tell: the service's estimate", 19L, PixelDaemon.waitFor(null, 19))
+    }
 }

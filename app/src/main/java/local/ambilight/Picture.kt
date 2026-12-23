@@ -5,6 +5,11 @@ import kotlin.math.abs
 /** Pure colour maths between a zone reading and the strip: saturation, the subtitle filter, zones -> LEDs. */
 object Picture {
     private const val SATURATION = 1.25f
+    /**
+     * Dark colours get at most this many times the light of the LED curve: reached only below ~8 of 255 (at the
+     * highest sensitivity), under the black gate, so it just keeps the very end of a fade a plain square to black.
+     */
+    private const val MAX_LIFT = 8f
 
     /** A little more saturation; very dark colours keep theirs, so noise in black doesn't turn colourful. */
     fun enhance(rgb: Int): Int {
@@ -67,15 +72,20 @@ object Picture {
      * calibration and fades, 0..1), then 8 bits.
      * LED 0 of the path lands at [offset]; [reverse] runs the path the other way.
      *
-     * With a [dither] state, the 8-bit rounding error is carried over to the next frame, so a slow fade in the
-     * dark moves through in-between levels instead of visible 1/255 steps. Without one, values are rounded.
+     * With [levels], each LED's 8-bit level is picked so that it never flickers and a slow fade in the dark still
+     * passes through in-between amounts of light (see [Levels]). Without, values are rounded.
+     *
+     * [darkGamma] below 2 lifts dark colours (see [Sensitivity]): a zone's light follows its brightest channel to
+     * that power instead of the square, all channels scaled together, so the hue stays.
      */
     fun leds(
-        zones: Array<FloatArray>, out: IntArray, reverse: Boolean, offset: Int, gains: FloatArray, dither: Dither? = null,
+        zones: Array<FloatArray>, out: IntArray, reverse: Boolean, offset: Int, gains: FloatArray, levels: Levels? = null,
+        darkGamma: Float = 2f,
     ) {
         val n = out.size
         val count = zones.size
-        val error = dither?.errors(n)
+        levels?.size(n)
+        val lift = FloatArray(count) { lift(zones[it], darkGamma) }
         for (i in 0 until n) {
             val u = ((i + 0.5f) / n * count - 0.5f).mod(count.toFloat())
             val i0 = u.toInt().mod(count)
@@ -85,19 +95,24 @@ object Picture {
             val led = ((if (reverse) n - 1 - i else i) + offset).mod(n)
             var rgb = 0
             for (c in 0 until 3) {
-                val light = light(zones[i0][c]) * (1f - t) + light(zones[i1][c]) * t
+                val light = light(zones[i0][c]) * lift[i0] * (1f - t) + light(zones[i1][c]) * lift[i1] * t
                 val v = light * 255f * gains[c]
-                val q = if (error == null) {
-                    Math.round(v)
-                } else {
-                    val k = led * 3 + c
-                    // shortcut: a fixed 0.5 threshold, no blue noise; fine at 120 frames/s on 72 LEDs.
-                    Math.round(v + error[k]).also { error[k] = if (v < 0.01f) 0f else v + error[k] - it }
-                }
+                val q = levels?.level(led * 3 + c, led, v) ?: Math.round(v)
                 rgb = (rgb shl 8) or q.coerceIn(0, 255)
             }
             out[led] = rgb
         }
+    }
+
+    /**
+     * How much more light a zone of [colour] gets than the LED curve gives: its brightest channel's light goes from
+     * the square to the power [gamma]. At most [MAX_LIFT]; a fade to black still ends at black.
+     */
+    internal fun lift(colour: FloatArray, gamma: Float): Float {
+        if (gamma >= 2f) return 1f
+        val m = maxOf(colour[0], colour[1], colour[2]).coerceIn(0f, 255f) / 255f
+        if (m <= 0f) return 1f
+        return Math.pow(m.toDouble(), (gamma - 2f).toDouble()).toFloat().coerceAtMost(MAX_LIFT)
     }
 
     /** Picture value (0..255, fractional) -> light 0..1 through the LED curve. */
@@ -106,13 +121,53 @@ object Picture {
         return x * x // ColourEngine.OUTPUT_GAMMA = 2
     }
 
-    /** Rounding error carried between frames, per LED and channel. Used by the render thread only. */
-    class Dither {
-        private var error = FloatArray(0)
+    /**
+     * Picks each LED's 8-bit level without ever flickering between two levels, while a slow fade in the dark still
+     * passes through in-between amounts of light:
+     *  - each LED moves to the next level at its own point between the two (an offset spread evenly along the
+     *    strip), so in a zone of ~5 LEDs a fade steps one LED at a time, a fifth of a level, instead of all at once;
+     *  - an LED keeps its level until the value is [HYSTERESIS] past that point, so a value resting near it
+     *    (picture noise, a slow drift) doesn't make it toggle. Below one level the margin shrinks with the value
+     *    (so does the noise there), so the last LEDs of a fade go out one by one too, not all together at the end.
+     *
+     * This replaced temporal dithering, which carried the rounding error to the next frame: a value of 6.27 came
+     * out as 6, 6, 6, 7, 6, 6, 7, ... At the low end one level is 15-50 % of an LED's light, a value close to a level
+     * gave a pattern repeating only a few times a second, and WLED shows about every other of the 120 frames a
+     * second anyway, so looked at directly the LEDs flickered (on a recorded menu scroll each LED went back and
+     * forth between two levels ~80 times a second over its three channels; with this picker ~1, from the picture).
+     * Used by the render thread only.
+     */
+    class Levels {
+        private var shown = IntArray(0)
 
-        fun errors(leds: Int): FloatArray {
-            if (error.size != leds * 3) error = FloatArray(leds * 3)
-            return error
+        fun size(leds: Int) {
+            if (shown.size != leds * 3) shown = IntArray(leds * 3)
+        }
+
+        /** Starts from the levels of [frame] (one 0xRRGGBB per LED), e.g. to fade out what the strip shows. */
+        fun seed(frame: IntArray) {
+            size(frame.size)
+            for (i in frame.indices) for (c in 0 until 3) shown[i * 3 + c] = frame[i] shr (16 - 8 * c) and 0xff
+        }
+
+        /** The level for channel [k] (LED * 3 + channel) of LED [led] at value [v] (0..255, fractional). */
+        fun level(k: Int, led: Int, v: Float): Int {
+            if (v < OFF) return 0.also { shown[k] = 0 } // black is black, whatever the offset
+            val o = offset(led)
+            val current = shown[k]
+            // Level q is this LED's for values in [q - o, q + 1 - o); keep it within a margin round that.
+            val margin = HYSTERESIS * minOf(1f, kotlin.math.sqrt(v))
+            if (v > current - o - margin && v < current + 1 - o + margin) return current
+            return kotlin.math.floor(v + o).toInt().coerceIn(0, 255).also { shown[k] = it }
+        }
+
+        companion object {
+            /** Of a level: a value has to move this far past the switching point to change it back. */
+            const val HYSTERESIS = 0.35f
+            /** Below this the LED is off. */
+            const val OFF = 0.02f
+            /** Evenly spread over 0..1 for any run of neighbouring LEDs (golden ratio steps). */
+            fun offset(led: Int): Float = ((led + 0.5f) * 0.618034f).let { it - it.toInt() }
         }
     }
 }

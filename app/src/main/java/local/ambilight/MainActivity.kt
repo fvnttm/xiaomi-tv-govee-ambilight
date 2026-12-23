@@ -63,13 +63,18 @@ import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
 import kotlin.math.exp
 
+/** Picture aspect for the ADB-only black-bar test screen. */
+internal var testRatio = 2.39f
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         startForegroundService(Intent(this, AmbilightService::class.java))
         val config = Config(this)
-        // For tests over ADB: am start -n local.ambilight/.MainActivity --es open picture|latency|wled
+        // For tests over ADB: am start -n local.ambilight/.MainActivity --es open picture|latency|wled|bars
+        // (bars: --es ratio 2.39)
         val open = intent.getStringExtra("open")
+        testRatio = intent.getStringExtra("ratio")?.toFloatOrNull() ?: 2.39f
         fun send(action: String) = startService(Intent(this, AmbilightService::class.java).setAction(action))
         setContent {
             App(config, open, onSegmentTest = { send(AmbilightService.ACTION_TEST) }) { send(AmbilightService.ACTION_WHITE) }
@@ -106,6 +111,7 @@ private fun App(config: Config, open: String?, onSegmentTest: () -> Unit, onWhit
     when (sub) {
         "picture" -> TestPicture { sub = null }
         "latency" -> LatencyTest { sub = null }
+        "bars" -> TestBars(testRatio) { sub = null }
         "wled" -> WledScreen(settings, onPick = { device ->
             change(settings.copy(
                 espIp = device.ip,
@@ -253,13 +259,17 @@ private fun ColumnScope.StartPage(s: Settings, status: Status.State, change: (Se
         LivePreview(status.segments, s.sides, Modifier.width(480.dp).height(290.dp).clip(RoundedCornerShape(14.dp)).background(ScreenColour), ring = 26.dp)
         Column(Modifier.weight(1f).height(290.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             StatusCard("Obraz", status.picture, Modifier.weight(1f))
-            StatusCard("Taśma", status.strip, Modifier.weight(1f))
+            StatusCard("Taśma", status.strip, Modifier.weight(1f), extra = status.wifi, extraOk = status.wifiOk)
             StatusCard("ADB", status.adb, Modifier.weight(1f))
         }
     }
     if (status.problem.isNotEmpty()) {
         Spacer(Modifier.height(10.dp))
         Problem(status.problem)
+    }
+    if (status.note.isNotEmpty()) {
+        Spacer(Modifier.height(10.dp))
+        Note(status.note)
     }
     Spacer(Modifier.height(14.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -287,13 +297,30 @@ private fun ColumnScope.StartPage(s: Settings, status: Status.State, change: (Se
     )
 }
 
+/** [extra]: one more short line under the value (Wi-Fi to WLED), in the warning colour unless [extraOk]. */
 @Composable
-private fun StatusCard(label: String, value: String, modifier: Modifier) {
+private fun StatusCard(label: String, value: String, modifier: Modifier, extra: String = "", extraOk: Boolean = true) {
     Column(modifier.fillMaxWidth().background(Panel, RoundedCornerShape(12.dp)).padding(horizontal = 14.dp, vertical = 10.dp)) {
         Text(label.uppercase(), color = TextMuted, fontSize = 10.sp, letterSpacing = 1.sp)
         Spacer(Modifier.height(3.dp))
         Text(value, color = TextPrimary, fontSize = 13.sp, lineHeight = 17.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (extra.isNotEmpty()) {
+            Text(
+                extra, color = if (extraOk) TextMuted else Warning, fontSize = 13.sp, lineHeight = 17.sp, maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
+}
+
+/** Something the app did by itself that is worth knowing, not a problem. */
+@Composable
+private fun Note(text: String) {
+    Text(
+        text,
+        Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(8.dp)).padding(horizontal = 12.dp, vertical = 8.dp),
+        color = TextPrimary, fontSize = 13.sp, lineHeight = 18.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
+    )
 }
 
 @Composable
@@ -407,7 +434,22 @@ private fun PicturePage(s: Settings, status: Status.State, change: (Settings) ->
             "Jasność całej taśmy. Liczona przed zaokrągleniem do 8 bitów, więc nie dodaje schodków w ciemnych scenach.",
             onFocus, onStep = { d -> change(s.copy(brightness = (s.brightness + 10 * d).coerceIn(10, 100))) },
         )
+        Explained(
+            "sensitivity", "Czułość na ciemne kolory", s.sensitivity.label,
+            "Ile światła dają ciemne kolory przy krawędzi: nocne niebo, ciemne wnętrza, przygaszone menu. Niska: " +
+                "jak sama krzywa diod, ciemne kolory ledwo widać na ścianie. Wysoka: świecą wyraźnie. Barwa zostaje " +
+                "ta sama, jasne kolory zmieniają się niewiele, a czerń dalej gasi taśmę.",
+            onFocus, onStep = { d -> change(s.copy(sensitivity = next(Sensitivity.entries, s.sensitivity, d))) },
+        )
         Section("Odczyt obrazu")
+        Explained(
+            "speed", "Szybkość odczytu", s.speed.label,
+            "Ile punktów obrazu na sekundę czyta aplikacja: im więcej, tym wcześniej taśma reaguje na zmianę. " +
+                "Standardowa: ok. 120/s, punkt na klatkę. Szybka: ok. 250/s, kilka punktów na klatkę. Maksymalna: do " +
+                "ok. 400/s. Przy ciężkim filmie 4K mniej, bo telewizor jest zajęty. Szybsze tryby zajmują nieco więcej " +
+                "procesora telewizora.",
+            onFocus, onStep = { d -> change(s.copy(speed = next(ReadSpeed.entries, s.speed, d))) },
+        )
         Explained(
             "sampling", "Próbkowanie strefy", s.sampling.label,
             "Każda strefa jest czytana po kolei w ${s.sampling.points} " +
@@ -433,7 +475,33 @@ private fun PicturePage(s: Settings, status: Status.State, change: (Settings) ->
             "Po włączeniu telewizora albo Ambilight taśma rozjaśnia się łagodnie do obrazu.",
             onFocus, onStep = { d -> change(s.copy(fadeInMs = next(Config.FADE_IN_MS, s.fadeInMs, d))) },
         )
-    }, extra = { focus -> if (focus?.key == "smoothing") SmoothingChart(s.smoothing) })
+    }, extra = { focus ->
+        when (focus?.key) {
+            "smoothing" -> SmoothingChart(s.smoothing)
+            "sensitivity" -> SensitivityChart(s.sensitivity)
+        }
+    })
+}
+
+/** Light of the strip against the picture's brightness for each sensitivity; the chosen one in the accent. */
+@Composable
+private fun SensitivityChart(chosen: Sensitivity) {
+    Canvas(Modifier.fillMaxWidth().height(70.dp)) {
+        val w = size.width
+        val h = size.height
+        drawLine(Line, Offset(0f, h - 1), Offset(w, h - 1), 1.dp.toPx())
+        for (p in Sensitivity.entries.sortedBy { it == chosen }) {
+            val path = Path()
+            for (i in 0..100) {
+                val v = 255f * i / 100f
+                val light = (v / 255f) * (v / 255f) * Picture.lift(floatArrayOf(v, v, v), p.gamma)
+                val px = w * i / 100f
+                val py = h - 2 - light * (h - 6)
+                if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+            }
+            drawPath(path, if (p == chosen) Accent else Line, style = Stroke(width = (if (p == chosen) 2.5f else 1.5f).dp.toPx()))
+        }
+    }
 }
 
 private fun seconds(ms: Int) = if (ms == 0) "od razu" else "${"%.1f".format(ms / 1000f).removeSuffix(",0").removeSuffix(".0")} s"

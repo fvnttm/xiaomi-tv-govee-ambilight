@@ -9,6 +9,12 @@ object Status {
         val adb: String = "—",
         val picture: String = "—",
         val strip: String = "—",
+        /** Wi-Fi to WLED while a session runs: the slowest ping of the last few seconds; empty otherwise. */
+        val wifi: String = "",
+        /** False while pings to WLED stall (the strip stutters). */
+        val wifiOk: Boolean = true,
+        /** What the Wi-Fi guard did lately (it stopped Settings scanning in the background...); empty: nothing. */
+        val note: String = "",
         val mode: String = "—",
         val problem: String = "",
         val segments: List<Int> = List(SEGMENTS) { 0 },
@@ -26,7 +32,7 @@ object Status {
         val new = change(old)
         state.value = new
         if (new.copy(segments = old.segments) != old) {
-            Log.i(TAG, "mode=${new.mode} | picture=${new.picture} | strip=${new.strip} | adb=${new.adb} | problem=${new.problem}")
+            Log.i(TAG, "mode=${new.mode} | picture=${new.picture} | strip=${new.strip} | wifi=${new.wifi} | adb=${new.adb} | problem=${new.problem} | note=${new.note}")
         }
     }
 }

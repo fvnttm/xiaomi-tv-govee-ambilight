@@ -86,29 +86,37 @@ class ColourEngineTest {
     }
 
     @Test
-    fun cutToBlackDarkensZonesNotReadYetTogether() {
+    fun aCutToBlackFadesEachZoneAtTheCutPace() {
         val t = readAll(0x969696, 0) + 2_000
         at(t, 0)
         engine.onReading(0, 0x000000, t)
-        assertTrue("one jump is not a cut", at(t + 20, 5)[0] > 149f)
         engine.onReading(1, 0x000000, t + 20)
-        val end = t + 20 + s.cutMs.toLong() + 10
-        for (z in listOf(0, 1, 5, 13)) assertTrue("zone $z dark", at(end, z)[0] <= 15f)
+        assertTrue("a zone not read yet keeps its colour", at(t + 40, 5)[0] > 149f)
+        engine.onReading(5, 0x000000, t + 40) // read after the cut was found: no slow release
+        val end = t + 40 + s.cutMs.toLong() + 10
+        for (z in listOf(0, 1, 5)) assertTrue("zone $z dark", at(end, z)[0] <= 15f)
+        assertTrue("its release would still glow", Smoothing.STANDARD.releaseMs > s.cutMs * 3)
     }
 
     @Test
-    fun cutToBrighterKeepsEachZonesHue() {
-        val t = readAll(0x281408, 0) + 2_000 // 40, 20, 8
-        at(t, 0)
-        engine.onReading(0, 0xa0502a, t)
-        engine.onReading(1, 0xa0502a, t + 20)
-        val c = at(t + 600, 7)
-        assertTrue("brighter: ${c[0]}", c[0] > 100f)
-        assertEquals("same hue (r:g)", 2f, c[0] / c[1], 0.1f)
+    fun aChangeInPartOfThePictureLeavesTheRestAlone() {
+        // A menu: dark sides, a grey header in the top middle; a row of red posters scrolls past the bottom edge.
+        val start = IntArray(zones) { z -> if (z == 4) 0x7b7a73 else 0x000000 }
+        for (z in 0 until zones) { at(z * 10L, 0); engine.onReading(z, start[z], z * 10L) }
+        var t = 2_000L
+        for (z in 9 until zones) { at(t, 0); engine.onReading(z, 0xc01010, t); t += 10 }
+        for (time in t..t + 600 step 8) {
+            for (z in 0 until 9) {
+                val c = at(time, z)
+                for (ch in 0 until 3) {
+                    assertEquals("zone $z unchanged at $time", (start[z] shr (16 - 8 * ch) and 0xff).toFloat(), c[ch], 0.5f)
+                }
+            }
+        }
     }
 
     @Test
-    fun readingAfterACutWinsOverThePrediction() {
+    fun aReadingAfterACutGoesWhereItSays() {
         val t = readAll(0x969696, 0) + 2_000
         at(t, 0)
         engine.onReading(0, 0x000000, t)
@@ -152,7 +160,10 @@ class ColourEngineTest {
             return o[0][0]
         }
         assertTrue("gliding lags: ${after(true)} < ${after(false)}", after(true) < after(false) - 3f)
-        assertEquals("only the spring: half way after 110 ms", 110f, after(false), 1.5f)
+        // Only the spring: a critically damped step from rest, 110 ms after the reading.
+        val wt = ColourEngine.omega(Smoothing.STANDARD.attackMs) * 110f
+        val spring = 100f + 20f * (1f - (1f + wt) * kotlin.math.exp(-wt))
+        assertEquals("only the spring after 110 ms", spring, after(false), 1.5f)
     }
 
     @Test
@@ -170,11 +181,109 @@ class ColourEngineTest {
         assertEquals(255, ColourEngine.OUTPUT[255])
     }
 
+    // ---- Read often (scan order: 25-250 readings per zone a second) ----
+
+    /**
+     * Replays a picture whose grey level is [picture] (ms -> 0..255) through a new engine, each zone read every
+     * [every] ms (zones spread over that time), and returns zone 0's output every 8 ms up to [until].
+     */
+    private fun replay(every: Long, until: Long, profile: Smoothing = Smoothing.STANDARD, picture: (Long) -> Int): List<Float> {
+        val e = ColourEngine(zones).apply { setSmoothing(profile) }
+        val o = Array(zones) { FloatArray(3) }
+        val next = LongArray(zones) { z -> z * every / zones }
+        val result = ArrayList<Float>()
+        var t = 0L
+        while (t <= until) {
+            for (z in 0 until zones) {
+                while (next[z] <= t) {
+                    val v = picture(next[z]).coerceIn(0, 255)
+                    e.onReading(z, (v shl 16) or (v shl 8) or v, next[z])
+                    next[z] += every
+                }
+            }
+            e.current(t, o)
+            result += o[0][0]
+            t += 8
+        }
+        return result
+    }
+
+    /** First output frame (8 ms each) from [from] ms on at or below [level]. */
+    private fun List<Float>.firstAtOrBelow(level: Float, from: Long): Long =
+        (from / 8 until size).first { this[it.toInt()] <= level } * 8 - from
+
     @Test
-    fun scaleKeepsHueWhenClipping() {
-        val c = ColourEngine.scale(0x804020, 3f) // would be 384, 192, 96
-        assertEquals(255, c shr 16 and 0xff)
-        assertEquals(128, c shr 8 and 0xff)
-        assertEquals(64, c and 0xff)
+    fun aFastFadeToBlackIsAsQuickWhenZonesAreReadOften() {
+        // Grey 150, then a fade to black over 300 ms at 3 s.
+        val fade = { t: Long -> if (t < 3_000) 150 else (150 - (t - 3_000) * 150 / 300).toInt() }
+        val slow = replay(133, 5_000, picture = fade).firstAtOrBelow(15f, 3_000) // one point per frame
+        val fast = replay(25, 5_000, picture = fade).firstAtOrBelow(15f, 3_000) // scan order
+        assertTrue("read often: $fast ms to 10 %, read every 133 ms: $slow ms", fast <= slow + 16)
+        // Counted in readings, the cut pace ended at the next reading and the fade crawled at the release pace.
+        assertTrue("near the cut pace, not the release pace: $fast ms", fast < 400)
+    }
+
+    @Test
+    fun aCutIsFollowedAtOnceWhenZonesAreReadOften() {
+        val cut = { t: Long -> if (t < 3_000) 150 else 0 }
+        val slow = replay(133, 5_000, picture = cut).firstAtOrBelow(15f, 3_000)
+        val fast = replay(25, 5_000, picture = cut).firstAtOrBelow(15f, 3_000)
+        assertTrue("read often: $fast ms, every 133 ms: $slow ms", fast <= slow)
+        assertTrue("within the cut pace and a reading: $fast ms", fast <= s.cutMs + 25 + 16)
+    }
+
+    @Test
+    fun aSpotChangingFastInOneZoneIsNotACut() {
+        // Zone 3 flickers between dark and bright many times a second (a strobe in a corner); the rest is still.
+        val e = ColourEngine(zones).apply { setSmoothing(Smoothing.STANDARD) }
+        val o = Array(zones) { FloatArray(3) }
+        for (z in 0 until zones) e.onReading(z, 0x646464, z.toLong())
+        for (t in 0L..2_000L step 8) e.current(t, o)
+        var t = 2_000L
+        while (t < 3_000) {
+            e.onReading(3, if ((t / 40) % 2 == 0L) 0xf0f0f0 else 0x141414, t)
+            e.current(t, o)
+            t += 5
+        }
+        for (z in 0 until zones) if (z != 3) assertEquals("zone $z unchanged", 100f, o[z][0], 0.5f)
+        // Zone 0 reads again, unchanged: it must not be pulled along at the cut pace either.
+        e.onReading(0, 0x646464, 3_000)
+        e.current(3_100, o)
+        assertEquals(100f, o[0][0], 0.5f)
+    }
+
+    @Test
+    fun unevenReadingsOfASlowFadeGiveASmoothRamp() {
+        // A slow fade from 60 to 120 over 2 s, read in bursts: three readings within 6 ms, then nothing for 120 ms.
+        val e = ColourEngine(zones).apply { setSmoothing(Smoothing.STANDARD) }
+        val o = Array(zones) { FloatArray(3) }
+        fun v(t: Long) = (60 + (t - 1_000).coerceIn(0, 2_000) * 60 / 2_000).toInt()
+        val outs = ArrayList<Float>()
+        var next = 0L
+        for (t in 0L..4_000L step 2) {
+            if (t >= next) {
+                for (k in 0 until 3) { val c = v(t + k * 2); e.onReading(0, (c shl 16) or (c shl 8) or c, t + k * 2) }
+                next = t + 126
+            }
+            if (t % 8 == 0L) { e.current(t, o); outs += o[0][0] }
+        }
+        // Between 1.3 s and 2.9 s the strip rises steadily: no stalls (a frame that doesn't rise) and no jumps.
+        val steps = (1_300 / 8 until 2_900 / 8).map { outs[it + 1] - outs[it] }
+        val mean = steps.average().toFloat()
+        assertTrue("rises", mean > 0.15f)
+        for (st in steps) assertTrue("steady: $st vs mean $mean", st > mean * 0.3f && st < mean * 2.5f)
+    }
+
+    @Test
+    fun aStillPictureReadOftenStaysStill() {
+        val e = ColourEngine(zones).apply { setSmoothing(Smoothing.STANDARD) }
+        val o = Array(zones) { FloatArray(3) }
+        for (t in 0L..3_000L step 4) {
+            e.onReading((t / 4 % zones).toInt(), 0x3c5a78, t)
+            if (t % 8 == 0L) e.current(t, o)
+        }
+        assertTrue("settled", !e.current(3_008, o))
+        assertEquals(60f, o[5][0], 0.05f)
+        assertEquals(120f, o[5][2], 0.05f)
     }
 }

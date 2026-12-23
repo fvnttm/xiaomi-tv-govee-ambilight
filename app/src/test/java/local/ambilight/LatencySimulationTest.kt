@@ -7,7 +7,7 @@ import kotlin.random.Random
 
 /**
  * The strip simulated against the real ColourEngine, with the TV's reading rhythm: zones are read one after another
- * every [READ_MS] (as at 60 Hz) and the render thread takes a frame every [SEND_MS]. The screen-to-HAL and network
+ * every [READ_MS] (one per 120 Hz panel frame) and the render thread takes a frame every [SEND_MS]. The screen-to-HAL and network
  * delays are not included.
  */
 class LatencySimulationTest {
@@ -66,10 +66,11 @@ class LatencySimulationTest {
             val endMedian = ends[ends.size / 2]
             println("$s: start (10%) median $startMedian ms, max ${starts.last()} ms; " +
                 "90% median $endMedian ms, max ${ends.last()} ms")
-            // Two readings must jump to recognise a cut; the strip then moves at once.
+            // The first zones read move at once.
             assertTrue("$s start $startMedian ms", startMedian <= 70)
-            // Two jumping readings to recognise the cut, then the cut pace.
-            assertTrue("$s 90% $endMedian ms", endMedian <= s.cutMs + 70)
+            // Zones aren't guessed: each moves when it is read, at the cut pace once the cut is recognised, so the
+            // mean of the strip arrives about the cut pace plus most of a round of reads after the flip.
+            assertTrue("$s 90% $endMedian ms", endMedian <= s.cutMs + zones * READ_MS * 3 / 4)
         }
     }
 
@@ -135,8 +136,8 @@ class LatencySimulationTest {
     }
 
     companion object {
-        /** One read per displayed frame plus margin: ceil(1000/60) + 2 ms, plus ~2 ms for the two HAL calls. */
-        const val READ_MS = 21L
+        /** One read per panel frame, synchronised to vsync: 8.33 ms at 120 Hz (~118 reads/s measured). */
+        const val READ_MS = 8L
         /** The render thread sends a frame every 1/120 s. */
         const val SEND_MS = 8L
     }
