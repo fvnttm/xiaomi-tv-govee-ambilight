@@ -10,6 +10,29 @@ enum class Sampling(val label: String, val points: Int) {
     PRECISE("dokładne", 4),
 }
 
+/**
+ * How the daemon times its pixel reads (see PixelDaemon). Standard: one point per panel frame, ~120 points/s.
+ * Fast: several points per frame, in scan order, ~240-280/s (~110-175 during a 4K film), ~20 % more CPU time.
+ * Maximum: also wakes every CPU right after each call starts, so the driver's sleep in each call ends sooner,
+ * ~270-390/s (~150-180 during a 4K film), ~35 % more CPU time. (Of the whole TV: 400 % = four cores.)
+ */
+enum class ReadSpeed(val label: String, val option: String) {
+    STANDARD("standardowa", "frame"),
+    FAST("szybka", "scan"),
+    MAX("maksymalna", "max"),
+}
+
+/**
+ * How much light dark colours give. The strip's light follows the zone's brightest channel to this power (2: the
+ * LED curve itself, where a colour at 40 of 255 gives only 2.5 % of the light and is hardly seen on the wall next
+ * to the picture); a lower power lifts dark colours. The hue stays: all channels of a zone are lifted together.
+ */
+enum class Sensitivity(val label: String, val gamma: Float) {
+    LOW("niska", 2.0f),
+    MEDIUM("średnia", 1.7f),
+    HIGH("wysoka", 1.4f),
+}
+
 /** Everything the user can set, read once so the render thread doesn't query preferences 120 times a second. */
 data class Settings(
     val enabled: Boolean,
@@ -35,9 +58,13 @@ data class Settings(
     /** Small changes glide over the time between readings: smoother, but up to ~0.3 s later. */
     val glide: Boolean,
     val sampling: Sampling,
+    /** How many points a second the daemon reads. */
+    val speed: ReadSpeed,
     /** How long the strip fades out on standby or when switched off, and in when it starts (ms, 0: at once). */
     val fadeOutMs: Int,
     val fadeInMs: Int,
+    /** How much light dark colours give. */
+    val sensitivity: Sensitivity,
     /** Index into [Calibration.walls] and [Calibration.whitePoints]. */
     val wall: Int,
     val whitePoint: Int,
@@ -68,8 +95,10 @@ class Config(context: Context) {
         blackFadeMs = prefs.getInt("black_fade_ms", 0).let { if (it in BLACK_FADE_MS) it else 0 },
         glide = prefs.getBoolean("glide", true),
         sampling = enumOf("sampling", Sampling.entries) ?: Sampling.BALANCED,
+        speed = enumOf("read_speed", ReadSpeed.entries) ?: ReadSpeed.STANDARD,
         fadeOutMs = prefs.getInt("fade_out_ms", 2000).let { if (it in FADE_OUT_MS) it else 2000 },
         fadeInMs = prefs.getInt("fade_in_ms", 1000).let { if (it in FADE_IN_MS) it else 1000 },
+        sensitivity = enumOf("sensitivity", Sensitivity.entries) ?: Sensitivity.MEDIUM,
         wall = prefs.getInt("wall", 0).coerceIn(Calibration.walls.indices),
         whitePoint = prefs.getInt("white_point", 1).coerceIn(Calibration.whitePoints.indices),
         gainR = prefs.getInt("gain_r", 100).coerceIn(MIN_GAIN, 100),
@@ -95,8 +124,10 @@ class Config(context: Context) {
         .putInt("black_fade_ms", s.blackFadeMs)
         .putBoolean("glide", s.glide)
         .putString("sampling", s.sampling.name)
+        .putString("read_speed", s.speed.name)
         .putInt("fade_out_ms", s.fadeOutMs)
         .putInt("fade_in_ms", s.fadeInMs)
+        .putString("sensitivity", s.sensitivity.name)
         .putInt("wall", s.wall)
         .putInt("white_point", s.whitePoint)
         .putInt("gain_r", s.gainR)

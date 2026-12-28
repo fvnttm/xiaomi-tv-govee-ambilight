@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug build only (installed as local.ambilight.probe next to the real app): a test pattern for SpeedProbe,
+     and no BootReceiver, so this copy never starts its own Ambilight service. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application>
+        <activity
+            android:name=".PatternActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" />
+        <receiver android:name=".BootReceiver" tools:node="remove" />
+    </application>
+</manifest>

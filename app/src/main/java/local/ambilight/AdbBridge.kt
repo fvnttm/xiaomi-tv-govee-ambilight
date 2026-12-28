@@ -34,12 +34,12 @@ class AdbBridge(private val context: Context) {
     }
 
     /**
-     * Shell command that runs PixelDaemon from this app's APK as the shell user.
-     * [frameMs] must cover one displayed frame at the current refresh rate (the HAL latches once per frame).
+     * Shell command that runs PixelDaemon from this app's APK as the shell user. [frameMs] covers one displayed
+     * frame at Android's refresh rate: the daemon's fallback when the HAL gives no vsync time.
      */
-    fun daemonCommand(panelW: Int, panelH: Int, sides: Int, frameMs: Int, pointsPerSegment: Int): String {
+    fun daemonCommand(panelW: Int, panelH: Int, sides: Int, frameMs: Int, pointsPerSegment: Int, speed: ReadSpeed): String {
         val apk = context.applicationInfo.sourceDir
         return "shell:CLASSPATH=$apk exec app_process /system/bin local.ambilight.PixelDaemon " +
-            "$panelW $panelH $sides ${SEGMENTS} $frameMs $pointsPerSegment"
+            "$panelW $panelH $sides ${SEGMENTS} $frameMs $pointsPerSegment speed=${speed.option}"
     }
 }

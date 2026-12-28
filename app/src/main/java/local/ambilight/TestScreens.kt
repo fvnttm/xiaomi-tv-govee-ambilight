@@ -46,6 +46,36 @@ fun TestPicture(onExit: () -> Unit) {
 }
 
 /**
+ * For tests over ADB only: a picture of aspect [ratio] (wider than 16:9: bars top and bottom; narrower: at the
+ * sides), with coloured stripes inside and a white "subtitle" in the bottom bar. Back closes it.
+ *   am start -n local.ambilight/.MainActivity --es open bars --es ratio 2.39
+ */
+@Composable
+fun TestBars(ratio: Float, onExit: () -> Unit) {
+    BackHandler(onBack = onExit)
+    val screen = 16f / 9f
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        val picture = if (ratio >= screen) {
+            Modifier.fillMaxWidth().fillMaxHeight(screen / ratio)
+        } else {
+            Modifier.fillMaxHeight().fillMaxWidth(ratio / screen)
+        }
+        androidx.compose.foundation.layout.Row(picture.align(Alignment.Center)) {
+            val colours = listOf(0xFFE04020, 0xFFE0A020, 0xFF40C040, 0xFF2080E0, 0xFF8040C0, 0xFFE04080)
+            for (c in colours) Box(Modifier.weight(1f).fillMaxHeight().background(Color(c)))
+        }
+        if (ratio > screen) {
+            Text(
+                "Napisy w dolnym pasie · obraz ${"%.2f".format(ratio)}:1",
+                Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp),
+                color = Color.White,
+                fontSize = 18.sp,
+            )
+        }
+    }
+}
+
+/**
  * Full screen flipping between black and white every 1.5 s for 30 s; LatencyProbe measures how long the reading
  * and the strip take to follow. The results stay on screen until Back.
  */

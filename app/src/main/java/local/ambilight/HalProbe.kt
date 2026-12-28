@@ -10,6 +10,14 @@ package local.ambilight
  *   pipe <count> <x1,y1> <x2,y2>
  *                           WaitVsync, then ask for x1,y1 and x2,y2 in turn, one call per frame; prints the asked
  *                           point, the returned position and colour, to see whether the answer names its point
+ *   clock                   the HAL's vsync time next to System.nanoTime and elapsedRealtimeNanos
+ *   scantest <seconds> <old|new> <x,y> ...
+ *                           the daemon's scan-timed reads of the points in turn, checked against each point's colour
+ *                           from slow double reads before and after (static pictures only); old: the HAL's period,
+ *                           synced every 2 s; new: the measured period, synced every 0.5 s
+ *   sched <count> <phase%> <x1,y1> <x2,y2>
+ *                           one ask per panel frame, timed <phase%> into the frame from the HAL's vsync time,
+ *                           alternating the points; counts answers that belong to the previous point
  * Unknown replies are printed as raw ints. Turn Ambilight off first, so the daemon doesn't share the latch.
  */
 object HalProbe {
@@ -26,6 +34,9 @@ object HalProbe {
                 "ldm" -> ldm(args[1].toInt(), args[2].toInt())
                 "vsync" -> vsync(args[1].toInt())
                 "pipe" -> pipe(args[1].toInt(), point(args[2]), point(args[3]))
+                "clock" -> clock()
+                "scantest" -> scantest(args[1].toInt(), args[2] == "new", args.drop(3).map { point(it) })
+                "sched" -> sched(args[1].toInt(), args[2].toInt(), point(args[3]), point(args[4]))
                 else -> println("modes: info | ldm <type> <count> | vsync <count> | pipe <count> <x,y> <x,y>")
             }
         } finally {
@@ -116,6 +127,93 @@ object HalProbe {
                 (r.getOrElse(11) { 0 } and 0xffff).coerceAtMost(255),
                 (System.nanoTime() - t) / 1e6))
         }
+    }
+
+    private fun clock() {
+        repeat(5) {
+            val v = RenderHal.vsync(controller)
+            println("vsync at ${v?.at} period ${v?.period}  nanoTime ${System.nanoTime()}  elapsed ${android.os.SystemClock.elapsedRealtimeNanos()}")
+            Thread.sleep(100)
+        }
+    }
+
+    private fun sched(count: Int, phasePct: Int, a: Pair<Int, Int>, b: Pair<Int, Int>) {
+        val v = RenderHal.vsync(controller) ?: error("no vsync info")
+        val offset = 0L // the HAL stamps vsync with System.nanoTime's clock (CLOCK_MONOTONIC)
+        println("period ${v.period} clock offset ${offset}")
+        val ref = v.at + offset
+        val period = v.period
+        val colours = IntArray(count)
+        val starts = LongArray(count)
+        var frame = (System.nanoTime() - ref) / period + 2
+        for (k in 0 until count) {
+            val p = if (k % 2 == 0) a else b
+            val target = ref + frame * period + period * phasePct / 100
+            while (true) {
+                val left = target - System.nanoTime()
+                if (left <= 0) break
+                if (left > 1_000_000) Thread.sleep((left - 500_000) / 1_000_000, 0) else Thread.onSpinWait()
+            }
+            starts[k] = System.nanoTime()
+            colours[k] = RenderHal.pixel(controller, p.first, p.second) ?: -1
+            frame++
+        }
+        // Answer k belongs to the point asked at k-1.
+        var lightA = 0; var lightB = 0; var nA = 0; var nB = 0
+        for (k in 1 until count) {
+            val l = (colours[k] shr 16 and 0xff) > 128
+            if ((k - 1) % 2 == 0) { nA++; if (l) lightA++ } else { nB++; if (l) lightB++ }
+        }
+        val late = (1 until count).count { (starts[it] - starts[it - 1]) > period * 3 / 2 }
+        println("asked A: $lightA/$nA light, asked B: $lightB/$nB light, late frames $late, " +
+            "rate %.1f/s".format((count - 1) * 1e9 / (starts[count - 1] - starts[0])))
+    }
+
+    private fun truth(points: List<Pair<Int, Int>>) = points.map { (x, y) ->
+        RenderHal.pixel(controller, x, y)
+        Thread.sleep(12)
+        RenderHal.pixel(controller, x, y) ?: -1
+    }
+
+    private fun scantest(seconds: Int, measured: Boolean, points: List<Pair<Int, Int>>) {
+        val before = truth(points)
+        val scan = Scan(2160)
+        fun sync() {
+            val v = RenderHal.vsync(controller) ?: error("no vsync info")
+            if (measured) scan.sync(v.at, v.period) else { scan.vsyncAt = v.at; scan.period = v.period }
+        }
+        sync()
+        val syncMs = if (measured) 500L else 2_000L
+        var nextSync = System.currentTimeMillis() + syncMs
+        val end = System.currentTimeMillis() + seconds * 1000L
+        var prev = -1
+        var prevY = -1
+        var prevEnd = 0L
+        val answers = ArrayList<Pair<Int, Int>>() // point index, colour
+        var unclear = 0
+        var i = 0
+        while (System.currentTimeMillis() < end) {
+            if (System.currentTimeMillis() >= nextSync) { sync(); nextSync += syncMs }
+            val (x, y) = points[i]
+            val t = scan.askTime(System.nanoTime(), y, prevY, prevEnd)
+            val wait = t - System.nanoTime()
+            if (wait > 0) java.util.concurrent.locks.LockSupport.parkNanos(wait)
+            val t0 = System.nanoTime()
+            val px = RenderHal.pixel(controller, x, y)
+            val t1 = System.nanoTime()
+            if (prev >= 0) {
+                if (px != null && scan.trusted(t0, t1, y, prevY, prevEnd)) answers += prev to px else unclear++
+            }
+            prev = i; prevY = y; prevEnd = t1
+            i = (i + 1) % points.size
+        }
+        val after = truth(points)
+        fun far(a: Int, b: Int) = (0..2).any { kotlin.math.abs((a shr (it * 8) and 0xff) - (b shr (it * 8) and 0xff)) > 24 }
+        val static = points.indices.filter { !far(before[it], after[it]) }
+        val checked = answers.filter { it.first in static }
+        val wrong = checked.count { (k, c) -> far(c, before[k]) }
+        println("${if (measured) "new" else "old"}: period ${scan.period} ns, ${answers.size / seconds} reads/s, " +
+            "wrong $wrong/${checked.size} (${static.size}/${points.size} points static), unclear $unclear")
     }
 
     private fun call(code: Int, write: (android.os.Parcel) -> Unit) = RenderHal.ints(code, write)

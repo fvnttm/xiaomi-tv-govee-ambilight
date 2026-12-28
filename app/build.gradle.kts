@@ -20,6 +20,10 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     buildTypes {
+        debug {
+            // Installs next to the real app; see src/debug/AndroidManifest.xml.
+            applicationIdSuffix = ".probe"
+        }
         release {
             // PixelDaemon is started by name through app_process, so keep every class as written.
             isMinifyEnabled = false
